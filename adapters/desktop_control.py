@@ -7,6 +7,7 @@ server advertises with the capability map, and `run_live_check` performs read-on
 real desktop (it clicks nothing). Both report evidence, not assumptions.
 '''
 import io
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -22,15 +23,26 @@ REQUIRED_CAPABILITIES: dict[str, str] = {
     "active_window": "identify the active window",
     "focus_window": "focus a window by title",
     "mouse_click": "move the mouse and click",
-    "mouse_drag": "press, drag and release (timeline edits)",
+    "double_click": "double-click (open items, select clips)",
+    "mouse_move": "move the pointer without clicking (calibration, hover, manual drag)",
+    "mouse_position": "read the pointer position (calibration against what the screenshot shows)",
+    "mouse_drag": "one-shot press, drag and release (timeline edits)",
+    "mouse_down": "press and hold a button (manual drag fallback)",
+    "mouse_up": "release a button (manual drag fallback)",
+    "list_windows": "enumerate windows (find CapCut)",
+    "list_monitors": "enumerate monitors (calibration on multi-monitor setups)",
+    "maximize_window": "maximise CapCut so layout is stable",
     "scroll": "scroll at a position",
     "key_shortcut": "press keys and shortcuts",
     "type_text": "type text",
     "wait": "wait / pause for the UI to settle",
 }
 OPTIONAL_CAPABILITIES: dict[str, str] = {
-    "list_windows": "enumerate windows",
     "wait_for_window": "wait until a window appears",
+    "restore_window": "restore a maximised window",
+    "find_text": "OCR: locate text on screen (needs the optional OCR extra)",
+    "click_text": "OCR: click text found on screen (needs the optional OCR extra)",
+    "wait_for_text": "OCR: wait until text appears (needs the optional OCR extra)",
 }
 
 RWARX_COMMIT = "846ecfe697f5f1c132019ecc9fcd34a8f4e2f54f"
@@ -47,7 +59,18 @@ BACKENDS: dict[str, dict[str, Any]] = {
             "active_window": ["computer_get_active_window"],
             "focus_window": ["computer_focus_window"],
             "mouse_click": ["computer_mouse_click"],
+            "double_click": ["computer_mouse_double_click"],
+            "mouse_move": ["computer_mouse_move"],
+            "mouse_position": ["computer_mouse_position"],
             "mouse_drag": ["computer_mouse_drag"],
+            "mouse_down": ["computer_mouse_down"],
+            "mouse_up": ["computer_mouse_up"],
+            "list_monitors": ["computer_list_monitors"],
+            "maximize_window": ["computer_maximize_window"],
+            "restore_window": ["computer_restore_window"],
+            "find_text": ["computer_find_text"],
+            "click_text": ["computer_click_text"],
+            "wait_for_text": ["computer_wait_for_text"],
             "scroll": ["computer_mouse_scroll"],
             "key_shortcut": ["computer_hotkey", "computer_key"],
             "type_text": ["computer_type"],
@@ -106,6 +129,8 @@ def capability_report(backend: str, tool_names: Sequence[str]) -> dict[str, Any]
             missing_required.append(cap)
         else:
             missing_optional.append(cap)
+    # A drag needs either the one-shot tool or the whole manual sequence; the skill relies on BOTH
+    # (one-shot first, manual down/move/up as the documented fallback), so report each separately.
     known = {t for ts in spec.values() for t in ts}
     return {"backend": backend, "present": present, "missing_required": missing_required,
             "missing_optional": missing_optional, "meets_requirements": not missing_required,
@@ -132,7 +157,8 @@ def run_live_check(backend: str, command: list[str], window_hint: str = "CapCut"
     supported = sys.platform in spec["platforms"]
     tools = spec["tools"]
     # Which tools to call is derived from the capability map, so a backend without them yields FAIL/SKIP.
-    shot, lw, aw, fw, wt = (tools.get(k, [None])[0] for k in ("screenshot", "list_windows", "active_window", "focus_window", "wait"))
+    shot, lw, aw, fw, wt, mp = (tools.get(k, [None])[0] for k in
+                                ("screenshot", "list_windows", "active_window", "focus_window", "wait", "mouse_position"))
 
     calls: list[tuple[str, dict[str, Any]]] = []
     if supported or force:
@@ -144,6 +170,8 @@ def run_live_check(backend: str, command: list[str], window_hint: str = "CapCut"
             calls.append((aw, {}))
         if wt:
             calls.append((wt, {"seconds": 0.2}))
+        if mp:
+            calls.append((mp, {}))  # read-only pointer query; moves nothing
     res = probe_stdio_mcp(command, env=env, calls=calls, timeout=timeout, keep_images=True)
     if not res["ok"] and not (supported or force):
         checks.append(_check("handshake", "SKIP",
@@ -158,7 +186,7 @@ def run_live_check(backend: str, command: list[str], window_hint: str = "CapCut"
                          "all required capabilities advertised" if caps["meets_requirements"]
                          else f"missing required: {', '.join(caps['missing_required'])}"))
     if not (supported or force):
-        for n in ("screenshot", "window_list", "active_window", "wait", "focus_window"):
+        for n in ("screenshot", "window_list", "active_window", "wait", "mouse_position", "focus_window"):
             checks.append(_check(n, "SKIP", f"backend supports {spec['platforms']}, this is {sys.platform}; needs a real desktop"))
         return {"backend": backend, "checks": checks, "capabilities": caps, "desktop_control_verified": False}
 
@@ -205,6 +233,16 @@ def run_live_check(backend: str, command: list[str], window_hint: str = "CapCut"
                          t[:160] if aw else "no active-window tool"))
     t, err = text_of(wt)
     checks.append(_check("wait", "FAIL" if (err or not wt) else "PASS", t[:120] if wt else "no wait tool"))
+    t, err = text_of(mp)
+    has_xy = bool(re.search(r"-?\d+\D+-?\d+", t))
+    if not mp:
+        checks.append(_check("mouse_position", "FAIL", "no mouse-position tool: pointer calibration is impossible"))
+    elif err:
+        checks.append(_check("mouse_position", "FAIL", t[:160]))
+    elif not has_xy:
+        checks.append(_check("mouse_position", "FAIL", f"response has no coordinates: {t[:120]!r}"))
+    else:
+        checks.append(_check("mouse_position", "PASS", t[:120]))
 
     # focus: separate call, only if the window exists (harmless: no click/typing)
     if fw and any(c["name"] == "window_list" and c["status"] == "PASS" for c in checks):
@@ -223,5 +261,13 @@ def run_live_check(backend: str, command: list[str], window_hint: str = "CapCut"
         checks.append(_check("focus_window", "SKIP", "target window not listed or no focus tool"))
 
     verified = all(c["status"] == "PASS" for c in checks if c["name"] in
-                   ("handshake", "capabilities", "screenshot", "window_list", "active_window", "wait", "focus_window"))
+                   ("handshake", "capabilities", "screenshot", "window_list", "active_window", "wait",
+                      "mouse_position", "focus_window"))
     return {"backend": backend, "checks": checks, "capabilities": caps, "desktop_control_verified": verified}
+
+
+def skill_tool_references(skill_path: str | Path) -> set[str]:
+    '''Every `computer_*` tool name the CapCut skill mentions (used to keep the skill and the capability
+    map in agreement; see tests).'''
+    text = Path(skill_path).read_text(encoding="utf-8")
+    return set(re.findall(r"\bcomputer_[a-z_]*[a-z]\b", text))

@@ -8,7 +8,10 @@
   Options:
     -PythonExe  <path|command>   Python 3.10+ used to create the venv (default: python; try "py" with -PythonArgs "-3.12")
     -PythonArgs <args>           Extra args for -PythonExe, e.g. "-3.12" when using the py launcher
-    -SkipDesktop                 Do not install the computer-use backend (requirements-desktop.txt)
+    -SkipDesktop                 Do not install the computer-use backend (requirements-desktop.txt), do not register it in
+                                 the generated configs, and run no desktop diagnostics. This is NOT an error: everything
+                                 else (core deps, media-tools, workflow-tools, analysis, ffprobe check) is still set up
+                                 and checked. CapCut cannot be operated until you re-run without -SkipDesktop.
     -SkipConfig                  Do not generate .mcp.json / link the skill
     -OpenCode                    Also generate opencode.json (current V2 schema) in addition to Claude Code's .mcp.json
 
@@ -66,10 +69,12 @@ if (-not (Test-Path (Join-Path $Root ".env"))) {
 
 if (-not $SkipConfig) {
     Step "Generating Claude Code config (.mcp.json) and linking the CapCut skill"
-    Run-Native $venvPy @((Join-Path $Root "adapters\setup_agents.py"), "--target", "claude", "--python", $venvPy)
+    $agentArgs = @((Join-Path $Root "adapters\setup_agents.py"), "--python", $venvPy)
+    if ($SkipDesktop) { $agentArgs += "--no-computer-use" }
+    Run-Native $venvPy ($agentArgs + @("--target", "claude"))
     if ($OpenCode) {
         Step "Generating OpenCode config (opencode.json, V2 schema)"
-        Run-Native $venvPy @((Join-Path $Root "adapters\setup_agents.py"), "--target", "opencode", "--python", $venvPy)
+        Run-Native $venvPy ($agentArgs + @("--target", "opencode"))
     }
 }
 
@@ -79,11 +84,17 @@ if (-not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
     Write-Host "         Without it, exported videos cannot be verified and the project cannot reach 10_completed." -ForegroundColor Yellow
 }
 
-Step "Running the diagnostic (start CapCut first for the live desktop checks)"
-& $venvPy -m adapters.diagnose
+if ($SkipDesktop) {
+    Step "Running the diagnostic WITHOUT desktop checks (-SkipDesktop)"
+    & $venvPy -m adapters.diagnose --skip-desktop
+} else {
+    Step "Running the diagnostic (start CapCut first for the live desktop checks)"
+    & $venvPy -m adapters.diagnose
+}
 $diagExit = $LASTEXITCODE
 Write-Host ""
 if ($diagExit -ne 0) { Write-Host "Diagnostic reported failures; see the [FAIL] lines above." -ForegroundColor Yellow } else { Write-Host "Diagnostic finished without FAIL checks." -ForegroundColor Green }
-Write-Host "Read the last line: desktop control is only VERIFIED if the live checks passed on this machine."
+if ($SkipDesktop) { Write-Host "Desktop backend was skipped by request; re-run without -SkipDesktop to install and check it." }
+else { Write-Host "Read the last line: desktop control is only VERIFIED if the live checks passed on this machine." }
 Write-Host "Next: docs\SETUP_WINDOWS.md, section 'Acceptance test in CapCut'."
 exit $diagExit

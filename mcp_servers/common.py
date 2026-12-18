@@ -2,6 +2,7 @@ from __future__ import annotations
 import functools, sys
 from typing import Any, Callable
 
+from core.analysis.signals import AnalysisError
 from core.errors import AIVEError
 
 
@@ -16,7 +17,9 @@ def guarded(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
     def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
         try:
             return fn(*args, **kwargs)
-        except (AIVEError, ValueError) as exc:  # includes pydantic.ValidationError
+        except KeyError as exc:  # unknown clip/asset ids: say what was not found
+            return {"ok": False, "error": f"Not found: {exc.args[0] if exc.args else exc}", "error_type": "NotFound"}
+        except (AIVEError, ValueError, AnalysisError) as exc:  # includes pydantic.ValidationError and PlanError
             return {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
         except Exception as exc:
             import traceback

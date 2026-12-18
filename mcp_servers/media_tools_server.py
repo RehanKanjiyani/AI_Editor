@@ -48,9 +48,11 @@ def search_audio(query: str, audio_kind: str = "sfx", limit: int = 8, min_durati
 
 @mcp.tool()
 @guarded
-def get_asset_info(provider: str, provider_id: str) -> dict[str, Any]:
-    '''Get authoritative metadata and download link for one asset from the provider's API.'''
-    return {"ok": True, "asset": _mgr().get_asset_info(provider, provider_id).model_dump(mode="json")}
+def get_asset_info(provider: str, provider_id: str, media_type: str | None = None) -> dict[str, Any]:
+    '''Get authoritative metadata and download link for one asset from the provider's API.
+    media_type (video|music|sfx) matters for Freesound, which serves both music and SFX: it is preserved in the result.'''
+    mt = MediaType(media_type.strip().lower()) if media_type else None
+    return {"ok": True, "asset": _mgr().get_asset_info(provider, provider_id, mt).model_dump(mode="json")}
 
 @mcp.tool()
 @guarded
@@ -74,9 +76,11 @@ def list_workspace_assets(project_id: str) -> dict[str, Any]:
 @mcp.tool()
 @guarded
 def verify_media_file(file_path: str) -> dict[str, Any]:
-    '''Validate a local media file (container header check, plus ffprobe stream parsing when available).'''
-    res = validate_media_file(file_path, _mgr().config.ffprobe_path)
-    return {"ok": res.valid, "validation": res.model_dump(mode="json")}
+    '''Validate a local media file and report how much was verified: `verification_level` is none | header (signature+size only) |
+    structure (ffprobe parsed the container) | decoded (ffmpeg decoded everything). Only structure/decoded are `fully_verified`.'''
+    cfg = _mgr().config
+    res = validate_media_file(file_path, cfg.ffprobe_path, ffmpeg_path=cfg.ffmpeg_path)
+    return {"ok": res.valid, "fully_verified": res.fully_verified, "validation": res.model_dump(mode="json")}
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")

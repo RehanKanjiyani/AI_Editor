@@ -65,7 +65,7 @@ class MediaProvider(ABC):
                min_duration: float | None = None, max_duration: float | None = None) -> list[MediaAsset]: ...
 
     @abstractmethod
-    def get_asset(self, provider_id: str) -> MediaAsset: ...
+    def get_asset(self, provider_id: str, media_type: MediaType | None = None) -> MediaAsset: ...
 
 
 class PexelsVideoProvider(MediaProvider):
@@ -112,7 +112,7 @@ class PexelsVideoProvider(MediaProvider):
         data = self._get_json(f"{self.BASE_URL}/search", params=params, headers={"Authorization": key})
         return [a for raw in (data.get("videos") or []) if (a := self._norm(raw)) is not None][:limit]
 
-    def get_asset(self, provider_id: str) -> MediaAsset:
+    def get_asset(self, provider_id: str, media_type: MediaType | None = None) -> MediaAsset:
         key = self._require_key()
         asset = self._norm(self._get_json(f"{self.BASE_URL}/videos/{provider_id}", headers={"Authorization": key}))
         if not asset:
@@ -167,7 +167,7 @@ class PixabayVideoProvider(MediaProvider):
                 break
         return out
 
-    def get_asset(self, provider_id: str) -> MediaAsset:
+    def get_asset(self, provider_id: str, media_type: MediaType | None = None) -> MediaAsset:
         key = self._require_key()
         hits = (self._get_json(self.BASE_URL, params={"key": key, "id": provider_id})).get("hits") or []
         asset = self._norm(hits[0]) if hits else None
@@ -208,10 +208,15 @@ class FreesoundProvider(MediaProvider):
         data = self._get_json(f"{self.BASE_URL}/search/text/", params=params, headers={"Authorization": f"Token {key}"})
         return [a for r in (data.get("results") or []) if (a := self._norm(r, media_type)) is not None][:limit]
 
-    def get_asset(self, provider_id: str) -> MediaAsset:
+    def get_asset(self, provider_id: str, media_type: MediaType | None = None) -> MediaAsset:
+        '''Freesound serves both music and SFX from one endpoint, so the requested type must be passed in
+        and is preserved (default SFX only when the caller does not say).'''
+        wanted = media_type or MediaType.SFX
+        if wanted not in self.supported_types:
+            raise ProviderError(self.name, f"Unsupported media type: {wanted.value}")
         key = self._require_key()
         data = self._get_json(f"{self.BASE_URL}/sounds/{provider_id}/", params={"fields": self.FIELDS}, headers={"Authorization": f"Token {key}"})
-        asset = self._norm(data, MediaType.SFX)
+        asset = self._norm(data, wanted)
         if not asset:
             raise ProviderError(self.name, f"Sound {provider_id} has no preview URL.")
         return asset
@@ -258,7 +263,7 @@ class JamendoProvider(MediaProvider):
                 break
         return out
 
-    def get_asset(self, provider_id: str) -> MediaAsset:
+    def get_asset(self, provider_id: str, media_type: MediaType | None = None) -> MediaAsset:
         cid = self._require_key()
         results = (self._get_json(self.BASE_URL, params={"client_id": cid, "format": "json", "id": provider_id, "audioformat": "mp32", "audiodlformat": "mp32"})).get("results") or []
         asset = self._norm(results[0]) if results else None

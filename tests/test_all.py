@@ -167,7 +167,7 @@ def test_download_by_id_ignores_caller_supplied_url(tmp_path):
     class Fake(MediaProvider):
         name, supported_types = "fakeprov", (MediaType.VIDEO,)
         def search(self, *a, **k): return []
-        def get_asset(self, pid): return _asset(pid, "fakeprov", url="https://authoritative.example/real.mp4")
+        def get_asset(self, pid, media_type=None): return _asset(pid, "fakeprov", url="https://authoritative.example/real.mp4")
     sess = MagicMock()
     sess.get.side_effect = lambda url, **k: _Stream(TINY_AV.read_bytes())
     mgr = MediaManager(_cfg(tmp_path), providers={"fakeprov": Fake("k")}, session=sess)
@@ -403,25 +403,31 @@ def test_export_cannot_verify_without_ffprobe(tmp_path):
     assert not wf.load_project(pid).export_verified
 
 
+def _capcut_export(wf, pid, name="final.mp4", src=None):
+    '''The honest export flow: record the export, export (simulated by a file copy), attach evidence.'''
+    op = wf.begin_export_operation(pid, f"exports/{name}")
+    exp = wf.project_dir(pid) / "exports" / name
+    shutil.copy(src or TINY_AV, exp)
+    time.sleep(0.01)
+    wf.verify_operation(pid, op.operation_id, "export-complete dialog visible", [_shot(wf, pid)["relative_path"]])
+    return op, exp
+
+
 @needs_ffprobe
 def test_full_workflow_to_completion_and_loop_back(tmp_path):
     wf = WorkflowManager(_cfg(tmp_path))
     pid = wf.init_project("Demo", "15s", target_resolution="72x128").project_id
     for stage in STAGE_ORDER[1:-1]:
         wf.advance_stage(pid, stage)
-    exp = wf.project_dir(pid) / "exports" / "final.mp4"
-    shutil.copy(TINY_AV, exp)
-    res = wf.verify_project_export(pid, exp, 0.5, 2.0, True, stable_seconds=0)
-    assert res["export_verified"], res["validation"]["errors"]
+    op, exp = _capcut_export(wf, pid)
+    res = wf.verify_project_export(pid, exp, 0.5, 2.0, True, stable_seconds=0, export_operation_id=op.operation_id)
+    assert res["export_verified"], res["problems"]
     assert wf.advance_stage(pid, WorkflowStage.COMPLETED).current_stage == WorkflowStage.COMPLETED
     st = wf.advance_stage(pid, WorkflowStage.REFINE_CORRECTIONS)  # sent back to editing
     assert st.export_verified is False
-    wrong = wf.project_dir(pid) / "exports" / "wrong_size.mp4"
-    shutil.copy(TINY_AV, wrong)
     wf.advance_stage(pid, WorkflowStage.EXPORT_VERIFY)
-    wf2 = WorkflowManager(_cfg(tmp_path))
-    wf2.load_project(pid)
-    bad = WorkflowManager(_cfg(tmp_path)).verify_project_export(pid, wrong, 10, None, False, stable_seconds=0)
+    op2, wrong = _capcut_export(wf, pid, "wrong_size.mp4")
+    bad = wf.verify_project_export(pid, wrong, 10, None, False, stable_seconds=0, export_operation_id=op2.operation_id)
     assert bad["export_verified"] is False  # 1s clip fails the 10s minimum
     with pytest.raises(WorkflowStateError):
         wf.advance_stage(pid, WorkflowStage.COMPLETED)

@@ -1,0 +1,10 @@
+# OPTIONAL analysis extras. Nothing else in the project needs them; every feature degrades to an explicit
+# "unavailable" result when a package is missing (analysis_status reports what is installed).
+# Both are CPU-only. Neither was exercised by this project's tests (only the "not installed" path is tested).
+# Install into the same venv:  python -m pip install -r requirements-optional.txt
+#
+# faster-whisper: speech transcription for transcribe_clip (downloads a model on first use; use the "tiny" or
+#                 "base" model on an i5 / 32 GB machine). Without it, supply an SRT via import_transcript.
+# rapidocr-onnxruntime: on-screen text detection in reference analysis and export critique.
+faster-whisper>=1.0,<2
+rapidocr-onnxruntime>=1.3,<2

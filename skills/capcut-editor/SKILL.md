@@ -1,6 +1,6 @@
 ---
 name: capcut-editor
-description: Operate the real CapCut Desktop app on Windows through screenshots, mouse, keyboard and drag actions (computer-use MCP) to create a project, import curated stock media, edit the timeline, preview, export, and verify the exported file, with screenshot evidence gating every claim of success.
+description: Make a short-form edit in the real CapCut Desktop app on Windows. Analyse a reference and the footage, choose clips, write an approved edit plan, carry it out in CapCut through screenshots, mouse and keyboard (computer-use MCP), export, and critique the export against the plan, with screenshot evidence gating every claim of success.
 ---
 
 # CapCut Desktop Editor — operating manual
@@ -40,12 +40,32 @@ real machine is also the first real test: log what differs from this manual.
 **Failures arrive as ordinary text starting with `ERROR (`, not as MCP errors. Read every result.** [TOOL]
 
 **workflow-tools** (this repo): `environment_status`, `init_edit_project`, `get_project_state`, `advance_workflow_stage`,
-`capture_screen`, `record_edit_operation`, `verify_edit_operation`, `record_operation_recovery`, `verify_ui_change`,
-`verify_export`, `audit_project_workspace`, `list_edit_projects`.
+`capture_screen`, `record_edit_operation` (takes `plan_item`), `verify_edit_operation`, `record_operation_recovery`, `verify_ui_change`,
+`begin_export_operation`, `verify_export`, `audit_project_workspace`, `list_edit_projects`.
+
+**analysis-tools** (this repo; the editing intelligence, needs ffmpeg/ffprobe, CPU only, no AI provider required):
+`analysis_status`, `analyze_reference_video`, `get_reference_profile`, `index_footage`, `get_footage_index`, `make_contact_sheet`,
+`annotate_footage`, `import_transcript`, `transcribe_clip`, `search_footage`, `select_clips`, `build_edit_plan`, `get_edit_plan`,
+`validate_edit_plan`, `revise_edit_plan`, `approve_edit_plan`, `get_capcut_steps`, `suggest_music`, `evaluate_audio_asset`,
+`add_music_to_plan`, `suggest_sfx_slots`, `critique_export`, `apply_critique_corrections`, `get_critique`.
+These tools never edit media or touch CapCut. They decide *what* to build and check *what came out*; you build it in CapCut.
 
 **media-tools** (this repo): `list_media_providers`, `search_videos`, `search_audio`, `get_asset_info`, `download_asset`,
 `list_workspace_assets`, `verify_media_file`. Needs the optional free API keys in `.env`. If none are set, ask the
 user for media files; never invent search results or URLs.
+
+## 1b. Plan before you touch CapCut (stages 1-3)
+
+The project requires an approved edit plan before CapCut work starts (`init_edit_project` default `require_edit_plan=true`;
+`advance_workflow_stage` refuses to leave `3_collect_organize` without one). Overrides exist (`allow_unplanned`) and are recorded in `accepted_risks`: do not use them silently.
+
+1. **Reference (optional but preferred).** `analyze_reference_video` -> style profile: shot lengths, cuts/min, pacing trend, transitions, tempo, key moments, on-screen text *only if the OCR extra is installed* (the result says when it is not). The numbers in `editing_targets` drive selection and planning.
+2. **Collect** footage and audio with media-tools (see C2). Check `fully_verified` / `verification_level`: `header` means the file was only sniffed (no ffprobe); you cannot advance past stage 3 with such assets unless you pass `allow_partial_media` knowingly.
+3. **Index.** `index_footage` -> shots, thumbnails, flags (`black`, `too_dark`, `overexposed`, `blurry`, `static`, `too_short`), duplicate shots, audio presence. Silent clips and unknown durations are handled and reported in `limitations`.
+4. **Look and annotate.** `make_contact_sheet(clip_id)`, then *look at the image* and call `annotate_footage` for what you actually see (description, subjects, actions, framing good/ok/poor). Annotate only what is visible. If you have speech, `import_transcript` (SRT or segments) or `transcribe_clip` (only if faster-whisper is installed).
+5. **Select.** `select_clips(subject, target_duration)`. Relevance comes from annotations/transcripts only; a file called `dog.mp4` is not evidence. Read each candidate's `components`, `reasons` and `warnings`; read `skipped` and the shortfall warnings; annotate more or collect more rather than accepting weak picks.
+6. **Audio.** `suggest_music` -> `evaluate_audio_asset` (downloads the preview from the provider by id and measures tempo, loudness, clipping, cut-on-beat fit) -> `add_music_to_plan`. `suggest_sfx_slots` proposes sparse effect positions (never inside speech). Roles are strict: music, sfx, dialogue, voiceover; dialogue/voiceover cannot come from stock assets. Keep the attribution that the plan records.
+7. **Plan.** `build_edit_plan`, then `validate_edit_plan`. Fix errors with `revise_edit_plan` (atomic ops; each revision returns to draft and shows the CapCut steps for the change). Warnings are advice, read them. `approve_edit_plan` only when you agree with it.
 
 ## 2. The action loop and what counts as evidence
 
@@ -85,7 +105,7 @@ said they have Pro. Free accounts export fine when every asset is free. If a pur
 - Calibrate: pick a visible, harmless target, compute its centre from the screenshot, `computer_mouse_move` there, then `computer_mouse_position`. If the reported position is more than a few pixels from your target, your coordinate space is wrong: re-read the screenshot header, retry with `monitor`/`scale` defaults, and do not click anything until it matches.
 - Evidence: one `capture_screen` showing CapCut maximised.
 
-**C1 — Project record.** `init_edit_project(name, brief, aspect_ratio, target_resolution, target_fps, target_duration_seconds)`.
+**C1 — Project record.** `init_edit_project(name, brief, aspect_ratio, target_resolution, target_fps, target_duration_seconds)` (gates on: see section 1b).
 The target resolution is later enforced on the export. Pick it from the brief, not from CapCut's default.
 
 **C2 — Collect media (stages 2–3).** `search_videos` / `search_audio`, choose deliberately by title, duration, orientation, licence; `download_asset`
@@ -103,7 +123,9 @@ Record licence/author of what you use. Freesound results are provider *previews*
 - Put the absolute folder path in the dialog's file-name field with `computer_type(..., use_clipboard=True)` and press Enter to enter the folder; then select the files (click first, Shift+click last, or Ctrl+A inside the list) and confirm with Open **[UNVERIFIED mechanics]**. Take a screenshot at each step.
 - Evidence: the Media bin shows one thumbnail per file. Count them against `list_workspace_assets`. Missing or greyed-out clips mean an unsupported file: record it, do not pretend.
 
-**C5 — Build the edit (stage 6).** Work in small steps; verify each.
+**C5 — Build the edit (stage 6).** Work in small steps; verify each. Follow `get_capcut_steps`: each step names the plan item and the observation that must be visible
+before it counts. Record each with `record_edit_operation(..., plan_item="c3")`, capture evidence, then `verify_edit_operation`. Take in/out points, order and timeline positions from the plan, not from memory.
+If CapCut's UI does not match what a step expects (different panel, missing option, a dialog you did not expect), stop, screenshot, record the uncertainty and recover; do not continue with destructive actions (delete, replace, ripple edits) until a fresh screenshot confirms the state.
 - *Place a clip*: drag its thumbnail from the Media bin onto the timeline (`computer_mouse_drag`; fall back to down/move/up) **[UNVERIFIED which gesture CapCut prefers, try the drag first]**. Evidence: a clip segment appears on the track at the drop position.
 - *Move the playhead*: click the timeline ruler, then read the timecode in the Player **[DOC: timecode is shown there]**. Fine-tune with arrow keys **[DOC: frame step]**. Do not trust where you clicked; trust the timecode.
 - *Split* at the playhead: select the clip, Ctrl+B **[DOC]** (Ctrl+Shift+B splits all unlocked tracks **[DOC]**). Evidence: two segments with a cut line at the playhead.
@@ -122,16 +144,20 @@ Record licence/author of what you use. Freesound results are provider *previews*
 **C7 — Transitions and effects.** Transitions and Effects tabs are in the Media & Tools bin **[DOC]**. Before applying, zoom the screenshot on the thumbnail and look for a Pro badge **[DOC]**. Drag a transition onto the cut **[UNVERIFIED gesture]**.
 Evidence: transition marker on the cut in the timeline; scrub the playhead across it and screenshot the Player.
 
-**C8 — Preview (stage 7).** Space plays/pauses **[DOC]**. You cannot watch motion, so sample: place the playhead at planned timestamps and screenshot the Player. Check: first frame is the intended hook, no black frames/gaps on the timeline (fit with Shift+Z), total length matches the brief, text stays inside safe areas, nothing past the end.
+**C8 — Preview (stage 7).** Optionally export a *draft* (low effort) and run `critique_export(export_path=...)` early: it is far more reliable than sampled screenshots. Space plays/pauses **[DOC]**. You cannot watch motion, so sample: place the playhead at planned timestamps and screenshot the Player. Check: first frame is the intended hook, no black frames/gaps on the timeline (fit with Shift+Z), total length matches the brief, text stays inside safe areas, nothing past the end.
 `advance_workflow_stage` to `7_preview_evaluate`, and loop back to `8_refine_corrections` when anything fails (looping back clears export verification on purpose).
 
-**C9 — Export (stage 9).**
+**C9 — Export and critique (stage 9).**
+- Call `begin_export_operation(project_id, destination)` BEFORE clicking Export. Afterwards capture the export-finished screenshot and `verify_edit_operation` it. A video file alone is not proof of a CapCut export.
 - Export button, or Ctrl+E **[DOC]**. The dialog offers resolution, bit rate (Lower/Recommended/Higher/Customised), H.264 codec, MP4 or MOV, frame rate **[DOC]**.
 - The save-folder field **[DOC: not stated; read it from the screenshot]**. Set it to the project's exports folder: `<workspace_dir>/projects/<project_id>/exports` (`workspace_dir` from `environment_status`). Choose MP4/H.264 and the resolution and frame rate from C1.
 - If the dialog flags Pro assets or asks to upgrade, close it, remove the badged items, retry **[DOC: Pro items are flagged at export]**.
 - Start the export. Poll with `computer_wait` and screenshots until an export-finished state is visible. Do not hard-code the finish message **[UNVERIFIED wording]**.
-- Then `verify_export(project_id, <absolute path>, min_duration_seconds, max_duration_seconds, require_audio)`. It needs ffprobe, waits for the file size to stop changing, checks streams, duration and exact resolution, and decodes the whole file when ffmpeg is present.
-  Only when it returns `ok: true` may you `advance_workflow_stage` to `10_completed`. If it fails, fix the cause in CapCut (loop back) rather than editing the file.
+- Then `verify_export(project_id, <absolute path>, export_operation_id=<id from begin_export_operation>, ...)`. It needs ffprobe, waits for the file size to stop changing, checks streams, duration and exact resolution, decodes the whole file when ffmpeg is present, and checks provenance (operation with screenshot evidence, file written after it, not a copy of a source asset). Read `problems` if it fails.
+  A file you did not export from CapCut in this project can be registered with `provenance="external"` and an `external_note`; completing then needs `accept_external_export=true` and the project keeps saying it is external.
+- **Critique.** `critique_export(project_id)` measures the export against the plan: duration/resolution/aspect, each planned cut time, unplanned cuts, whether each planned moment really appears (perceptual match to the source), black frames and gaps, freezes, pacing, audio missing/clipping/loudness/silence, text (OCR only if installed). A success here means no measurable defect, not that the edit is good; read the `unverified` list (e.g. music-vs-speech balance) and judge those yourself from the preview.
+- **Correct.** For each blocking issue: `apply_critique_corrections` (mechanical plan fixes + the CapCut steps for exactly that change) and/or fix by hand per the issue's `capcut_hint`. Roll back with `advance_workflow_stage` to `8_refine_corrections` (this invalidates the old export and critique on purpose), perform the steps, re-export (`begin_export_operation` again), `verify_export`, `critique_export` again. Repeat until nothing blocking remains.
+- Only then `advance_workflow_stage` to `10_completed`. With a required plan this needs a passing critique of *this* export and the *current* plan revision (`accept_unreviewed_edit` overrides, recorded). If you override anything, say so in the final report.
 
 ## 4. Recovery
 

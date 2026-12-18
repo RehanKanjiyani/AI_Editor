@@ -5,7 +5,7 @@ rwarx/opencode-computer-use: failures are returned as ordinary text starting wit
 isError. It controls no real desktop. Passing tests against it prove our diagnostic parses and judges
 results correctly; they do NOT prove the real backend works on Windows.
 
-Mode via env FAKE_DESKTOP_MODE: ok | no_capcut | blank | error_text
+Mode via env FAKE_DESKTOP_MODE: ok | no_capcut | blank | error_text | no_mouse_position
 '''
 import base64, io, os, sys
 from pathlib import Path
@@ -108,6 +108,50 @@ def computer_key(key: str, screenshot_after: bool = False, monitor: int = 0) -> 
 def computer_type(text: str, interval: float = 0.0, use_clipboard: bool = False, screenshot_after: bool = True, monitor: int = 0) -> str:
     '''Type (stub).'''
     return f"Typed {len(text)} chars"
+
+
+@mcp.tool()
+def computer_mouse_position() -> str:
+    '''Pointer position.'''
+    if MODE in ("error_text", "no_mouse_position"):
+        return "ERROR (computer_mouse_position): unavailable"
+    return "Mouse at (640, 360)"
+
+
+@mcp.tool()
+def computer_mouse_move(x: int, y: int, screenshot_after: bool = False, monitor: int = 0) -> str:
+    '''Move (stub).'''
+    return f"Moved to ({x},{y})"
+
+
+@mcp.tool()
+def computer_mouse_double_click(x: int, y: int, screenshot_after: bool = True, monitor: int = 0) -> str:
+    '''Double click (stub).'''
+    return f"Double-clicked ({x},{y})"
+
+
+@mcp.tool()
+def computer_mouse_down(button: str = "left") -> str:
+    '''Press (stub).'''
+    return "Down"
+
+
+@mcp.tool()
+def computer_mouse_up(button: str = "left") -> str:
+    '''Release (stub).'''
+    return "Up"
+
+
+@mcp.tool()
+def computer_list_monitors() -> str:
+    '''Monitors (stub).'''
+    return "0: 1920x1080 primary"
+
+
+@mcp.tool()
+def computer_maximize_window(target: str = "") -> str:
+    '''Maximise (stub).'''
+    return "Maximized"
 
 
 if __name__ == "__main__":

@@ -19,7 +19,8 @@ from adapters.mcp_probe import full_env, probe_stdio_mcp
 from adapters.diagnose import EXPECTED_TOOLS
 
 FAKE = str(Path(__file__).resolve().parent / "fake_desktop_server.py")
-SERVERS = {"media-tools": "media_tools_server.py", "workflow-tools": "workflow_tools_server.py"}
+SERVERS = {"media-tools": "media_tools_server.py", "workflow-tools": "workflow_tools_server.py",
+           "analysis-tools": "analysis_tools_server.py"}
 
 
 def _tool(res, name):
@@ -110,7 +111,7 @@ CU = [PY, "-m", "opencode_computer_use"]
 def test_claude_config_format_is_separate_from_opencode():
     cfg = setup_agents.build_claude_config(PY, CU, platform="win32")
     assert set(cfg) == {"mcpServers"}
-    assert set(cfg["mcpServers"]) == {"media-tools", "workflow-tools", "computer-use"}
+    assert set(cfg["mcpServers"]) == {"media-tools", "workflow-tools", "analysis-tools", "computer-use"}
     for s in cfg["mcpServers"].values():
         assert s["type"] == "stdio" and isinstance(s["command"], str) and isinstance(s["args"], list)
         assert "enabled" not in s and "environment" not in s
@@ -177,7 +178,9 @@ def test_open_computer_use_does_not_meet_requirements():
     '''Tool list from probing v1.1.7: no wait / active-window / focus tools, which is why it is not the default.'''
     tools = ["click", "drag", "get_app_state", "list_apps", "perform_secondary_action", "press_key", "scroll", "set_value", "type_text"]
     rep = capability_report("open-computer-use", tools)
-    assert set(rep["missing_required"]) == {"active_window", "focus_window", "wait"}
+    assert set(rep["missing_required"]) == {
+        "active_window", "focus_window", "wait", "double_click", "mouse_move", "mouse_position",
+        "mouse_down", "mouse_up", "list_monitors", "maximize_window"}
     assert rep["other_tools"] == ["perform_secondary_action", "set_value"]
 
 

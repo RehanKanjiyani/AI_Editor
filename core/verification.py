@@ -6,6 +6,13 @@ from PIL import Image, ImageChops
 from core.models import MediaValidationResult
 
 HEADER_BYTES = 64
+VERIFICATION_LEVELS = ("none", "header", "structure", "decoded")
+FULL_LEVELS = frozenset({"structure", "decoded"})
+
+
+def is_fully_verified(level: str | None) -> bool:
+    '''Only a parsed container (or a full decode) counts. A matching file signature does not.'''
+    return level in FULL_LEVELS
 
 
 def _read_header(p: Path, n: int = HEADER_BYTES) -> bytes:
@@ -37,12 +44,14 @@ def _detect_container(header: bytes) -> str | None:
     return None
 
 
-def validate_media_file(path: str | Path, ffprobe_path: str | None = None, min_size_bytes: int = 128) -> MediaValidationResult:
-    '''Validate a media file.
+def validate_media_file(path: str | Path, ffprobe_path: str | None = None, min_size_bytes: int = 128,
+                        ffmpeg_path: str | None = None) -> MediaValidationResult:
+    '''Validate a media file and report HOW MUCH was verified (`verification_level`).
 
-    Without ffprobe this is only a header/size sniff (a warning says so): a file
-    that merely *starts* like an MP4 will pass. With ffprobe the container is
-    actually parsed and streams/duration are read from it.
+    * Without ffprobe the result is "header" (signature + size only): a file that merely *starts* like an
+      MP4 passes. It is `valid` (not rejected) but NOT `fully_verified`.
+    * With ffprobe the container is parsed -> "structure". A WAV parsed by the stdlib is also "structure".
+    * With ffmpeg_path as well, the whole file is decoded -> "decoded".
     '''
     p = Path(path)
     if not p.is_file():
@@ -100,11 +109,26 @@ def validate_media_file(path: str | Path, ffprobe_path: str | None = None, min_s
     elif not ffprobe_path and container in ("mp4/mov", "mkv/webm", "mp3", "ogg", "flac"):
         warnings.append("ffprobe not available: only the file header and size were checked, not the stream structure.")
 
+    valid = len(errors) == 0
+    level = "none"
+    if valid:
+        parsed_wav = container == "wav" and audio_codec == "pcm"
+        level = "structure" if (used_ffprobe or parsed_wav) else "header"
+        if level == "structure" and ffmpeg_path and used_ffprobe:
+            ok, msg = decode_check(p, ffmpeg_path)
+            if ok:
+                level = "decoded"
+            else:
+                errors.append(f"Full decode check failed: {msg}")
+                valid, level = False, "none"
+        if level == "header" and not any("header" in w for w in warnings):
+            warnings.append("Only the file signature and size were checked (header level), not the stream structure.")
     return MediaValidationResult(
-        path=str(p), exists=True, valid=len(errors) == 0, file_size_bytes=size,
+        path=str(p), exists=True, valid=valid, file_size_bytes=size,
         detected_container=container, duration_seconds=duration, width=width, height=height,
         video_codec=video_codec, audio_codec=audio_codec, has_video=has_video,
         has_audio=has_audio, used_ffprobe=used_ffprobe, errors=errors, warnings=warnings,
+        verification_level=level, fully_verified=is_fully_verified(level) and valid,
     )
 
 
@@ -199,6 +223,12 @@ def verify_export_video(
         elif not ffmpeg_path:
             res.warnings.append("ffmpeg not available: full decode check skipped.")
     res.valid = len(res.errors) == 0
+    if not res.valid:
+        res.verification_level, res.fully_verified = "none", False
+    elif res.used_ffprobe and ffmpeg_path:
+        res.verification_level, res.fully_verified = "decoded", True
+    elif res.used_ffprobe:
+        res.verification_level, res.fully_verified = "structure", True
     return res
 
 
@@ -212,6 +242,7 @@ def verify_workspace_organization(project_dir: str | Path) -> dict[str, Any]:
     if missing:
         issues.append(f"Missing dirs: {', '.join(missing)}")
     broken: list[str] = []
+    partial: list[str] = []
     count = 0
     mf = root / "assets_manifest.json"
     if mf.is_file():
@@ -222,9 +253,14 @@ def verify_workspace_organization(project_dir: str | Path) -> dict[str, Any]:
             issues.append(f"assets_manifest.json unreadable: {exc}")
         count = len(items)
         broken = [str(i.get("local_path")) for i in items if not i.get("local_path") or not Path(i["local_path"]).is_file()]
+        partial = [str(i.get("local_path")) for i in items
+                   if not is_fully_verified(i.get("verification_level")) and i.get("local_path") not in broken]
+        if partial:
+            issues.append(f"{len(partial)} asset(s) are only header-checked (install ffprobe and re-verify): {partial}")
         if broken:
             issues.append(f"Missing manifest files: {broken}")
-    return {"project_dir": str(root), "valid": len(issues) == 0, "manifest_asset_count": count, "broken_asset_paths": broken, "issues": issues}
+    return {"project_dir": str(root), "valid": len(issues) == 0, "manifest_asset_count": count, "broken_asset_paths": broken,
+            "partially_verified_assets": partial, "issues": issues}
 
 
 def compare_ui_screenshots(before_path: str | Path, after_path: str | Path, min_changed_ratio: float = 0.002,

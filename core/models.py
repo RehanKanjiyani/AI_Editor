@@ -34,6 +34,13 @@ class MediaAsset(BaseModel):
     def canonical_key(self) -> str:
         return f"{self.provider.lower()}:{self.provider_id}"
 
+    @property
+    def record_key(self) -> str:
+        '''Key of the downloaded-asset record. The same provider id can legitimately be downloaded as two
+        different media types (a Freesound sound used as music AND as an SFX), so non-video assets carry
+        their media type in the key and the two records never overwrite each other.'''
+        return self.canonical_key if self.media_type == MediaType.VIDEO else f"{self.canonical_key}:{self.media_type.value}"
+
 class DownloadedAssetRecord(BaseModel):
     canonical_key: str
     provider: str
@@ -51,7 +58,9 @@ class DownloadedAssetRecord(BaseModel):
     width: int | None = None
     height: int | None = None
     downloaded_at: str = Field(default_factory=utc_now_iso)
-    verified: bool = False
+    verified: bool = False  # kept for compatibility: True only when verification_level is structure/decoded
+    verification_level: str = "none"
+    fully_verified: bool = False
     verification_details: dict[str, Any] = Field(default_factory=dict)
 
 class MediaValidationResult(BaseModel):
@@ -68,6 +77,13 @@ class MediaValidationResult(BaseModel):
     has_video: bool = False
     has_audio: bool = False
     used_ffprobe: bool = False
+    # How much was actually checked (see core.verification.VERIFICATION_LEVELS):
+    #   none      invalid / not checked
+    #   header    file signature and size only: a truncated or garbage file with a good header passes this
+    #   structure container parsed (ffprobe, or the stdlib WAV reader): streams and duration are real
+    #   decoded   every frame/sample decoded by FFmpeg without error
+    verification_level: str = "none"
+    fully_verified: bool = False  # True only for levels "structure" and "decoded"
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -100,8 +116,32 @@ class EditOperation(BaseModel):
     evidence_files: list[str] = Field(default_factory=list)
     error: str | None = None
     recovery_action: str | None = None
+    # Set when a rollback to an earlier stage made this operation's evidence stale. The record is kept
+    # for the audit trail, but it no longer counts as verification of the current project state.
+    invalidated: bool = False
+    invalidated_reason: str | None = None
+    plan_item: str | None = None  # id of the edit-plan clip/audio/text item this operation carries out
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+class ExportProvenance(str, Enum):
+    CAPCUT = "capcut_export"          # produced by CapCut during this project (operation + evidence + freshness)
+    EXTERNAL = "external_import"      # supplied by the user / another tool; NOT claimed to come from CapCut
+
+class ExportRecord(BaseModel):
+    path: str
+    provenance: ExportProvenance
+    recorded_at: str = Field(default_factory=utc_now_iso)
+    export_operation_id: str | None = None
+    evidence_files: list[str] = Field(default_factory=list)
+    file_size_bytes: int = 0
+    file_mtime: str | None = None
+    sha256: str | None = None
+    verification_level: str = "none"
+    structurally_valid: bool = False
+    verified: bool = False  # structurally valid AND provenance requirements met
+    problems: list[str] = Field(default_factory=list)
+    note: str | None = None
 
 class ProjectState(BaseModel):
     project_id: str
@@ -117,6 +157,15 @@ class ProjectState(BaseModel):
     capcut_project_name: str | None = None
     export_path: str | None = None
     export_verified: bool = False
+    export_record: ExportRecord | None = None
+    # Editing intelligence gates (set require_edit_plan at project creation): an approved, valid edit plan is needed
+    # before CapCut work starts, and a passing critique of the CURRENT export (same plan revision) before completion.
+    require_edit_plan: bool = False
+    last_critique: dict[str, Any] | None = None
+    accepted_risks: list[str] = Field(default_factory=list)
+    # Stage -> ISO time it was completed; rolled back together with completed_stages.
+    stage_completed_at: dict[str, str] = Field(default_factory=dict)
+    rollbacks: list[dict[str, Any]] = Field(default_factory=list)
     operations: list[EditOperation] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)

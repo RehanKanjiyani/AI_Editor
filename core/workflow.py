@@ -1,5 +1,5 @@
 from __future__ import annotations
-import time, uuid
+import hashlib, json, time, uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -7,9 +7,10 @@ from PIL import Image
 from core.capture import capture_to_file, default_grab
 from core.config import AppConfig
 from core.errors import WorkflowStateError
-from core.models import EditOperation, OperationStatus, ProjectState, WorkflowStage, utc_now_iso
+from core.models import (EditOperation, ExportProvenance, ExportRecord, OperationStatus, ProjectState,
+                         WorkflowStage, utc_now_iso)
 from core.paths import normalize_project_name, project_path, validate_project_id
-from core.verification import verify_export_video, verify_workspace_organization
+from core.verification import is_fully_verified, verify_export_video, verify_workspace_organization
 
 STAGE_ORDER = list(WorkflowStage)
 EVIDENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
@@ -34,7 +35,7 @@ class WorkflowManager:
         self, project_name: str, brief: str, project_id: str | None = None,
         aspect_ratio: str = "9:16", target_resolution: str = "1080x1920",
         target_fps: int = 30, target_duration_seconds: float | None = None,
-        reference_notes: list[str] | None = None,
+        reference_notes: list[str] | None = None, require_edit_plan: bool = False,
     ) -> ProjectState:
         if not brief.strip():
             raise WorkflowStateError("Brief cannot be empty.")
@@ -50,7 +51,7 @@ class WorkflowManager:
             project_id=pid, project_name=project_name.strip(), brief=brief.strip(),
             aspect_ratio=aspect_ratio, target_resolution=target_resolution,
             target_fps=target_fps, target_duration_seconds=target_duration_seconds,
-            reference_notes=list(reference_notes or []),
+            reference_notes=list(reference_notes or []), require_edit_plan=require_edit_plan,
         )
         self._save(st)
         return st
@@ -59,7 +60,36 @@ class WorkflowManager:
         p = self.state_path(pid)
         if not p.is_file():
             raise WorkflowStateError(f"Project '{pid}' not found.")
-        return ProjectState.model_validate_json(p.read_text(encoding="utf-8"))
+        st = ProjectState.model_validate_json(p.read_text(encoding="utf-8"))
+        self._heal(st)
+        return st
+
+    @staticmethod
+    def _heal(st: ProjectState) -> None:
+        '''Drop completion records that cannot be true for the current stage (e.g. a state file written before
+        rollbacks invalidated them). Never *adds* completion.'''
+        cur = STAGE_ORDER.index(st.current_stage)
+        st.completed_stages = [x for x in st.completed_stages if STAGE_ORDER.index(x) < cur]
+        st.stage_completed_at = {k: v for k, v in st.stage_completed_at.items()
+                                 if WorkflowStage(k) in st.completed_stages}
+        if st.export_verified and (st.export_record is None or not st.export_record.verified
+                                   or cur < STAGE_ORDER.index(WorkflowStage.EXPORT_VERIFY)):
+            st.export_verified = False
+
+    def stage_consistency(self, st: ProjectState) -> list[str]:
+        '''Problems that make the stage/completion record untrustworthy. Empty list = consistent.'''
+        issues: list[str] = []
+        cur = STAGE_ORDER.index(st.current_stage)
+        done = {STAGE_ORDER.index(x) for x in st.completed_stages}
+        for i in range(cur):
+            if i not in done:
+                issues.append(f"stage {STAGE_ORDER[i].value} precedes the current stage but is not recorded as completed")
+        for i in done:
+            if i >= cur:
+                issues.append(f"stage {STAGE_ORDER[i].value} is recorded completed but is not before the current stage")
+        if st.current_stage == WorkflowStage.COMPLETED and not (st.export_verified and st.export_record and st.export_record.verified):
+            issues.append("project is 10_completed without a verified export record")
+        return issues
 
     def list_projects(self) -> list[dict[str, Any]]:
         out = []
@@ -77,23 +107,124 @@ class WorkflowManager:
         tmp.write_text(st.model_dump_json(indent=2), encoding="utf-8")
         tmp.replace(target)  # atomic: a crash cannot leave a half-written state file
 
-    def advance_stage(self, pid: str, next_stage: WorkflowStage, capcut_project_name: str | None = None) -> ProjectState:
+    def advance_stage(self, pid: str, next_stage: WorkflowStage, capcut_project_name: str | None = None,
+                      allow_partial_media: bool = False, accept_external_export: bool = False,
+                      allow_unplanned: bool = False, accept_unreviewed_edit: bool = False) -> ProjectState:
         st = self.load_project(pid)
         cur_i, nxt_i = STAGE_ORDER.index(st.current_stage), STAGE_ORDER.index(next_stage)
         if nxt_i > cur_i + 1:
             raise WorkflowStateError(f"Cannot skip from {st.current_stage.value} to {next_stage.value}.")
-        if next_stage == WorkflowStage.COMPLETED and not st.export_verified:
-            raise WorkflowStateError("Cannot complete project before verify_export succeeds.")
-        if nxt_i > cur_i and st.current_stage not in st.completed_stages:
-            st.completed_stages.append(st.current_stage)
-        if nxt_i < STAGE_ORDER.index(WorkflowStage.EXPORT_VERIFY) and st.export_verified:
-            # Looping back to edit invalidates the earlier export: it must be re-exported and re-verified.
-            st.export_verified = False
+        if nxt_i > cur_i:
+            self._check_prerequisites(st, pid, next_stage, allow_partial_media, accept_external_export, allow_unplanned, accept_unreviewed_edit)
+            if st.current_stage not in st.completed_stages:
+                st.completed_stages.append(st.current_stage)
+                st.stage_completed_at[st.current_stage.value] = utc_now_iso()
+        elif nxt_i < cur_i:
+            self._rollback(st, next_stage)
         st.current_stage = next_stage
         if capcut_project_name:
             st.capcut_project_name = capcut_project_name
+        self._heal(st)
         self._save(st)
         return st
+
+    def plan_gate_problem(self, pid: str) -> str | None:
+        '''None when an approved, currently-valid edit plan exists; otherwise why not.'''
+        from core.analysis.common import read_json
+        from core.planner import PlanError, load_plan, validate_plan
+        pdir = self.project_dir(pid)
+        try:
+            plan = load_plan(pdir)
+        except PlanError as exc:
+            return str(exc)
+        if plan.status != "approved":
+            return f"The edit plan (revision {plan.revision}) is not approved. Validate it and call approve_edit_plan."
+        val = validate_plan(plan, read_json(pdir / "analysis" / "footage_index.json", None), read_json(pdir / "assets_manifest.json", None))
+        if not val["valid"]:
+            return "The approved plan no longer validates: " + "; ".join(val["errors"][:3])
+        return None
+
+    def record_critique(self, pid: str, critique: dict[str, Any]) -> ProjectState:
+        st = self.load_project(pid)
+        st.last_critique = {"export_sha256": critique["export"]["sha256"], "plan_revision": critique["plan_revision"], "passed": bool(critique["passed"]),
+                            "blocking_issue_count": critique["blocking_issue_count"], "warning_count": critique["warning_count"],
+                            "unverified": critique.get("unverified", []), "saved_to": critique.get("saved_to"), "at": utc_now_iso(), "invalidated": False}
+        self._save(st)
+        return st
+
+    def _check_prerequisites(self, st: ProjectState, pid: str, target: WorkflowStage, allow_partial_media: bool,
+                             accept_external_export: bool, allow_unplanned: bool = False, accept_unreviewed_edit: bool = False) -> None:
+        leaving = st.current_stage
+        if st.require_edit_plan and leaving == WorkflowStage.COLLECT_ORGANIZE:
+            problem = self.plan_gate_problem(pid)
+            if problem and not allow_unplanned:
+                raise WorkflowStateError(f"Cannot start CapCut work without an approved edit plan: {problem} "
+                                         "(allow_unplanned=True proceeds knowingly and is recorded).")
+            if problem:
+                st.accepted_risks.append(f"started CapCut work without an approved plan ({problem})")
+        if leaving == WorkflowStage.COLLECT_ORGANIZE and not allow_partial_media:
+            partial = self.partially_verified_assets(pid)
+            if partial:
+                raise WorkflowStateError(
+                    f"{len(partial)} collected asset(s) are only header-checked (no ffprobe), not fully verified: "
+                    f"{partial[:5]}. Install ffprobe and re-download/re-verify them, or pass allow_partial_media=True "
+                    "to proceed knowingly.")
+        if target == WorkflowStage.COMPLETED:
+            rec = st.export_record
+            if not (st.export_verified and rec and rec.verified):
+                raise WorkflowStateError("Cannot complete project before verify_export succeeds for the current edit.")
+            if st.require_edit_plan:
+                crit = st.last_critique
+                reviewed = bool(crit and not crit.get("invalidated") and crit["export_sha256"] == rec.sha256 and crit["passed"])
+                if reviewed:
+                    plan_problem = self.plan_gate_problem(pid)
+                    from core.planner import load_plan
+                    reviewed = crit["plan_revision"] == load_plan(self.project_dir(pid)).revision if plan_problem is None else False
+                if not reviewed and not accept_unreviewed_edit:
+                    raise WorkflowStateError(
+                        "A successful export is not proof of a good edit. Run critique_export on this exact export with the current plan "
+                        "revision and fix every blocking issue, or pass accept_unreviewed_edit=True to complete knowingly (recorded).")
+                if not reviewed:
+                    st.accepted_risks.append("completed without a passing critique of the current export")
+            if rec.provenance == ExportProvenance.EXTERNAL and not accept_external_export:
+                raise WorkflowStateError(
+                    "The verified file was imported as an EXTERNAL export, not produced by CapCut in this project. "
+                    "Pass accept_external_export=True to complete anyway; the project will keep recording that "
+                    "provenance.")
+
+    def _rollback(self, st: ProjectState, target: WorkflowStage) -> None:
+        '''Moving back to an earlier stage makes everything that depended on later stages stale.'''
+        t_i = STAGE_ORDER.index(target)
+        dropped = [x.value for x in st.completed_stages if STAGE_ORDER.index(x) >= t_i]
+        st.completed_stages = [x for x in st.completed_stages if STAGE_ORDER.index(x) < t_i]
+        st.stage_completed_at = {k: v for k, v in st.stage_completed_at.items() if WorkflowStage(k) in st.completed_stages}
+        invalidated = 0
+        for op in st.operations:
+            if STAGE_ORDER.index(op.stage) > t_i and not op.invalidated:
+                op.invalidated, op.invalidated_reason = True, f"rolled back from {st.current_stage.value} to {target.value}"
+                op.updated_at = utc_now_iso()
+                invalidated += 1
+        export_reset = bool(st.export_verified or (st.export_record and st.export_record.verified))
+        if t_i < STAGE_ORDER.index(WorkflowStage.EXPORT_VERIFY):
+            st.export_verified = False
+            if st.export_record:
+                st.export_record.verified = False
+                st.export_record.problems.append(f"invalidated by rollback to {target.value}: re-export and re-verify")
+        if st.last_critique and t_i < STAGE_ORDER.index(WorkflowStage.EXPORT_VERIFY):
+            st.last_critique["invalidated"] = True
+        st.rollbacks.append({"at": utc_now_iso(), "from": st.current_stage.value, "to": target.value,
+                             "completed_stages_dropped": dropped, "operations_invalidated": invalidated,
+                             "export_invalidated": export_reset})
+
+    def partially_verified_assets(self, pid: str) -> list[str]:
+        mf = self.project_dir(pid) / "assets_manifest.json"
+        if not mf.is_file():
+            return []
+        try:
+            items = json.loads(mf.read_text(encoding="utf-8")).get("assets") or []
+        except (ValueError, OSError):
+            return []
+        return [str(a.get("local_path")) for a in items if not is_fully_verified(a.get("verification_level"))]
 
     # ---------------------------------------------------------------- evidence
     def _resolve_evidence_files(self, pid: str, files: Sequence[str] | None, newer_than_epoch: float | None = None,
@@ -141,7 +272,7 @@ class WorkflowManager:
 
     def record_operation(self, pid: str, action: str, description: str, status: OperationStatus = OperationStatus.EXECUTED_UNVERIFIED,
                          evidence: str | None = None, error: str | None = None, recovery_action: str | None = None,
-                         evidence_files: Sequence[str] | None = None) -> EditOperation:
+                         evidence_files: Sequence[str] | None = None, plan_item: str | None = None) -> EditOperation:
         files: list[str] = []
         if evidence_files:
             files = self._resolve_evidence_files(pid, evidence_files, max_age_seconds=DIRECT_EVIDENCE_MAX_AGE_SECONDS)
@@ -153,7 +284,7 @@ class WorkflowManager:
             action=action.strip(), description=description.strip(), status=status,
             evidence=evidence.strip() if evidence else None, evidence_files=files,
             error=error.strip() if error else None,
-            recovery_action=recovery_action.strip() if recovery_action else None,
+            recovery_action=recovery_action.strip() if recovery_action else None, plan_item=plan_item,
         )
         st.operations.append(op)
         self._save(st)
@@ -204,21 +335,99 @@ class WorkflowManager:
         return info
 
     # ------------------------------------------------------------------ export
+    def begin_export_operation(self, pid: str, destination: str, description: str | None = None) -> EditOperation:
+        '''Record that a CapCut export is about to be started (before clicking Export in CapCut).
+
+        The returned operation id is later passed to verify_project_export so the file can be tied to this
+        action: it must have been written AFTER this operation was recorded.
+        '''
+        st = self.load_project(pid)
+        if st.current_stage != WorkflowStage.EXPORT_VERIFY:
+            raise WorkflowStateError(f"Exports are recorded in stage 9_export_verify (current: {st.current_stage.value}).")
+        if not destination.strip():
+            raise WorkflowStateError("destination (the folder/file chosen in CapCut's export dialog) is required.")
+        return self.record_operation(pid, "export", (description or "Export from CapCut") + f" -> {destination.strip()}",
+                                     OperationStatus.EXECUTED_UNVERIFIED)
+
+    def _other_known_media_hashes(self, pid: str) -> set[str]:
+        mf = self.project_dir(pid) / "assets_manifest.json"
+        try:
+            return {a["sha256"] for a in json.loads(mf.read_text(encoding="utf-8")).get("assets", []) if a.get("sha256")}
+        except (OSError, ValueError, KeyError):
+            return set()
+
     def verify_project_export(self, pid: str, export_path: str | Path, min_duration_seconds: float | None = None,
                               max_duration_seconds: float | None = None, require_audio: bool = False,
-                              stable_seconds: float = 1.0) -> dict[str, Any]:
+                              stable_seconds: float = 1.0, provenance: str = "capcut",
+                              export_operation_id: str | None = None, external_note: str | None = None) -> dict[str, Any]:
+        '''Verify an exported video AND where it came from.
+
+        provenance="capcut" (default): the file must be structurally valid (ffprobe + decode), tied to a recorded
+        export operation that has screenshot evidence, written after that operation began, and must not be
+        byte-identical to a collected source asset. A valid video alone is NOT proof of a CapCut export.
+        provenance="external": the file is structurally verified and recorded as an externally supplied
+        export (external_note required); it never claims to come from CapCut.
+        '''
         st = self.load_project(pid)
+        try:
+            prov = {"capcut": ExportProvenance.CAPCUT, "external": ExportProvenance.EXTERNAL}[provenance]
+        except KeyError:
+            raise WorkflowStateError("provenance must be 'capcut' or 'external'.") from None
         ew = eh = None
         if "x" in st.target_resolution.lower():
             a, b = st.target_resolution.lower().split("x", 1)
             if a.isdigit() and b.isdigit():
                 ew, eh = int(a), int(b)
-        val = verify_export_video(export_path, self.config.ffprobe_path, min_duration_seconds, max_duration_seconds,
+        path = Path(export_path)
+        val = verify_export_video(path, self.config.ffprobe_path, min_duration_seconds, max_duration_seconds,
                                   require_audio, ew, eh, ffmpeg_path=self.config.ffmpeg_path, stable_seconds=stable_seconds)
-        st.export_path = str(Path(export_path).resolve())
-        st.export_verified = val.valid
+        problems: list[str] = list(val.errors)
+        sha = size = mtime = None
+        evidence_files: list[str] = []
+        if path.is_file():
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                for block in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(block)
+            sha, size = h.hexdigest(), path.stat().st_size
+            mtime = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat()
+            if sha in self._other_known_media_hashes(pid):
+                problems.append("The file is byte-identical to a collected source asset: that is not an edited export.")
+        if prov == ExportProvenance.CAPCUT:
+            if st.current_stage != WorkflowStage.EXPORT_VERIFY:
+                problems.append(f"Export verification happens in 9_export_verify (current: {st.current_stage.value}).")
+            op = next((o for o in st.operations if o.operation_id == export_operation_id), None) if export_operation_id else None
+            if op is None:
+                problems.append("No export_operation_id: call begin_export_operation before exporting in CapCut and pass its id. "
+                                "To register a file that did not come from CapCut here, use provenance='external'.")
+            elif op.action != "export" or op.invalidated:
+                problems.append(f"Operation {op.operation_id} is not a current export operation.")
+            else:
+                if not op.evidence_files:
+                    problems.append("The export operation has no screenshot evidence: capture the export-complete state "
+                                    "and attach it with verify_edit_operation.")
+                evidence_files = list(op.evidence_files)
+                if path.is_file() and path.stat().st_mtime < datetime.fromisoformat(op.created_at).timestamp() - CLOCK_SLACK_SECONDS:
+                    problems.append("The file was last written BEFORE the export operation was recorded, so this export "
+                                    "step did not produce it.")
+        else:
+            if not (external_note and external_note.strip()):
+                problems.append("external_note (who/what produced the file) is required for an external export.")
+        ok = not problems
+        rec = ExportRecord(
+            path=str(path.resolve()), provenance=prov, export_operation_id=export_operation_id,
+            evidence_files=evidence_files, file_size_bytes=size or 0, file_mtime=mtime, sha256=sha,
+            verification_level=val.verification_level, structurally_valid=val.valid, verified=ok, problems=problems,
+            note=external_note.strip() if external_note else None)
+        st.export_record, st.export_path, st.export_verified = rec, str(path.resolve()), ok
         self._save(st)
-        return {"project_id": pid, "export_verified": val.valid, "validation": val.model_dump(mode="json")}
+        return {"project_id": pid, "export_verified": ok, "provenance": prov.value, "problems": problems,
+                "export_record": rec.model_dump(mode="json"), "validation": val.model_dump(mode="json")}
 
     def audit_workspace(self, pid: str) -> dict[str, Any]:
-        return verify_workspace_organization(self.project_dir(pid))
+        res = verify_workspace_organization(self.project_dir(pid))
+        issues = self.stage_consistency(self.load_project(pid))
+        res["stage_consistency_issues"] = issues
+        if issues:
+            res["valid"] = False
+        return res

@@ -43,9 +43,14 @@ def environment_status() -> dict[str, Any]:
 
 @mcp.tool()
 @guarded
-def init_edit_project(project_name: str, brief: str, project_id: str | None = None, aspect_ratio: str = "9:16", target_resolution: str = "1080x1920", target_fps: int = 30, target_duration_seconds: float | None = None, reference_notes: list[str] | None = None) -> dict[str, Any]:
-    '''Initialize a new editing project workspace and state file.'''
-    return {"ok": True, "project": _wf().init_project(project_name, brief, project_id, aspect_ratio, target_resolution, target_fps, target_duration_seconds, reference_notes).model_dump(mode="json")}
+def init_edit_project(project_name: str, brief: str, project_id: str | None = None, aspect_ratio: str = "9:16", target_resolution: str = "1080x1920", target_fps: int = 30, target_duration_seconds: float | None = None, reference_notes: list[str] | None = None, require_edit_plan: bool = True) -> dict[str, Any]:
+    '''Initialize a new editing project workspace and state file.
+
+    require_edit_plan=true (default) enforces the editing-intelligence gates: an approved, valid edit plan (analysis-tools:
+    build_edit_plan / approve_edit_plan) before CapCut work starts, and a passing critique_export of the current export before
+    10_completed. Set false only for a manual project without analysis.
+    '''
+    return {"ok": True, "project": _wf().init_project(project_name, brief, project_id, aspect_ratio, target_resolution, target_fps, target_duration_seconds, reference_notes, require_edit_plan).model_dump(mode="json")}
 
 @mcp.tool()
 @guarded
@@ -61,9 +66,18 @@ def get_project_state(project_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 @guarded
-def advance_workflow_stage(project_id: str, next_stage: str, capcut_project_name: str | None = None) -> dict[str, Any]:
-    '''Advance one stage (or loop back for corrections). Looping back before 9_export_verify clears export_verified.'''
-    return {"ok": True, "project": _wf().advance_stage(project_id, WorkflowStage(next_stage), capcut_project_name).model_dump(mode="json")}
+def advance_workflow_stage(project_id: str, next_stage: str, capcut_project_name: str | None = None, allow_partial_media: bool = False,
+                           accept_external_export: bool = False, allow_unplanned: bool = False, accept_unreviewed_edit: bool = False) -> dict[str, Any]:
+    '''Advance one stage, or roll back to an earlier one for corrections.
+
+    Rolling back drops the completion records of that stage and later ones, marks later operations `invalidated`, and clears the
+    verified export and critique: re-export and re-verify. Gates (each has an explicit, recorded override):
+    leaving 3_collect_organize needs fully verified media (allow_partial_media) and, when require_edit_plan, an approved valid plan (allow_unplanned);
+    10_completed needs a verified export (an external one needs accept_external_export) and, when require_edit_plan, a passing critique
+    of that export (accept_unreviewed_edit). Overrides are listed in `accepted_risks`.
+    '''
+    return {"ok": True, "project": _wf().advance_stage(project_id, WorkflowStage(next_stage), capcut_project_name, allow_partial_media,
+                                                       accept_external_export, allow_unplanned, accept_unreviewed_edit).model_dump(mode="json")}
 
 @mcp.tool()
 @guarded
@@ -78,9 +92,10 @@ def capture_screen(project_id: str, label: str, region: list[int] | None = None)
 
 @mcp.tool()
 @guarded
-def record_edit_operation(project_id: str, action: str, description: str, status: str = "executed_unverified", evidence: str | None = None, evidence_files: list[str] | None = None) -> dict[str, Any]:
-    '''Log a CapCut desktop action. status=verified requires `evidence` text AND evidence_files (screenshots saved via capture_screen).'''
-    return {"ok": True, "operation": _wf().record_operation(project_id, action, description, OperationStatus(status), evidence, evidence_files=evidence_files).model_dump(mode="json")}
+def record_edit_operation(project_id: str, action: str, description: str, status: str = "executed_unverified", evidence: str | None = None, evidence_files: list[str] | None = None, plan_item: str | None = None) -> dict[str, Any]:
+    '''Log a CapCut desktop action. status=verified requires `evidence` text AND evidence_files (screenshots saved via capture_screen).
+    plan_item = the edit-plan item id (e.g. "c3") this action carries out, so progress against the plan is traceable.'''
+    return {"ok": True, "operation": _wf().record_operation(project_id, action, description, OperationStatus(status), evidence, evidence_files=evidence_files, plan_item=plan_item).model_dump(mode="json")}
 
 @mcp.tool()
 @guarded
@@ -107,9 +122,24 @@ def verify_ui_change(before_screenshot_path: str, after_screenshot_path: str, mi
 
 @mcp.tool()
 @guarded
-def verify_export(project_id: str, export_path: str, min_duration_seconds: float | None = None, max_duration_seconds: float | None = None, require_audio: bool = False) -> dict[str, Any]:
-    '''Verify CapCut's exported video with ffprobe (required) and a full ffmpeg decode check; must succeed before 10_completed.'''
-    res = _wf().verify_project_export(project_id, export_path, min_duration_seconds, max_duration_seconds, require_audio)
+def begin_export_operation(project_id: str, destination: str, description: str | None = None) -> dict[str, Any]:
+    '''Record that a CapCut export is about to start (stage 9_export_verify). Call BEFORE clicking Export, then attach a screenshot of
+    the export-complete state with verify_edit_operation, then call verify_export with the returned operation_id.'''
+    op = _wf().begin_export_operation(project_id, destination, description)
+    return {"ok": True, "operation": op.model_dump(mode="json"), "next": "Export in CapCut, capture_screen the finished state, verify_edit_operation, then verify_export(export_operation_id=...)."}
+
+@mcp.tool()
+@guarded
+def verify_export(project_id: str, export_path: str, min_duration_seconds: float | None = None, max_duration_seconds: float | None = None, require_audio: bool = False,
+                  export_operation_id: str | None = None, provenance: str = "capcut", external_note: str | None = None) -> dict[str, Any]:
+    '''Verify an export's structure (ffprobe + full decode) AND its provenance. A valid video alone is not a CapCut export.
+
+    provenance="capcut" (default) needs export_operation_id from begin_export_operation, screenshot evidence on that operation, a file written after it,
+    and a file that is not a copy of a source asset. provenance="external" registers a file made elsewhere (external_note required); completing
+    then needs accept_external_export. Returns `problems` explaining anything that failed.
+    '''
+    res = _wf().verify_project_export(project_id, export_path, min_duration_seconds, max_duration_seconds, require_audio,
+                                      provenance=provenance, export_operation_id=export_operation_id, external_note=external_note)
     return {"ok": res["export_verified"], **res}
 
 @mcp.tool()

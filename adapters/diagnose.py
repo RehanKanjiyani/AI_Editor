@@ -26,8 +26,17 @@ EXPECTED_TOOLS = {
                     "list_workspace_assets", "verify_media_file"},
     "workflow-tools": {"environment_status", "init_edit_project", "list_edit_projects", "get_project_state",
                        "advance_workflow_stage", "capture_screen", "record_edit_operation", "verify_edit_operation",
-                       "record_operation_recovery", "verify_ui_change", "verify_export", "audit_project_workspace"},
+                       "record_operation_recovery", "verify_ui_change", "begin_export_operation", "verify_export",
+                       "audit_project_workspace"},
+    "analysis-tools": {"analysis_status", "analyze_reference_video", "get_reference_profile", "index_footage", "get_footage_index",
+                       "make_contact_sheet", "annotate_footage", "import_transcript", "transcribe_clip", "search_footage",
+                       "select_clips", "build_edit_plan", "get_edit_plan", "validate_edit_plan", "revise_edit_plan",
+                       "approve_edit_plan", "get_capcut_steps", "suggest_music", "evaluate_audio_asset", "add_music_to_plan",
+                       "suggest_sfx_slots", "critique_export", "apply_critique_corrections", "get_critique"},
 }
+SERVER_SCRIPTS = {"media-tools": "media_tools_server.py", "workflow-tools": "workflow_tools_server.py",
+                  "analysis-tools": "analysis_tools_server.py"}
+SAMPLE_CALLS = {"media-tools": "list_media_providers", "workflow-tools": "environment_status", "analysis-tools": "analysis_status"}
 
 
 def _row(name: str, status: str, detail: str) -> dict[str, str]:
@@ -78,9 +87,8 @@ def check_servers(python: str) -> list[dict[str, str]]:
     rows = []
     with tempfile.TemporaryDirectory() as ws:
         env = full_env(AIVE_WORKSPACE_DIR=ws)
-        for name, script in (("media-tools", "media_tools_server.py"), ("workflow-tools", "workflow_tools_server.py")):
-            res = probe_stdio_mcp([python, str(ROOT / "mcp_servers" / script)], env=env, timeout=60,
-                                  calls=[("environment_status" if name == "workflow-tools" else "list_media_providers", {})])
+        for name, script in SERVER_SCRIPTS.items():
+            res = probe_stdio_mcp([python, str(ROOT / "mcp_servers" / script)], env=env, timeout=60, calls=[(SAMPLE_CALLS[name], {})])
             if not res["ok"]:
                 rows.append(_row(f"server:{name}", "FAIL", res.get("error") or "unknown error"))
                 continue
@@ -99,13 +107,13 @@ def check_servers(python: str) -> list[dict[str, str]]:
     return rows
 
 
-def check_config_files() -> list[dict[str, str]]:
+def check_config_files(skip_desktop: bool = False) -> list[dict[str, str]]:
     rows = []
     mcp = ROOT / ".mcp.json"
     if mcp.is_file():
         try:
             servers = json.loads(mcp.read_text(encoding="utf-8")).get("mcpServers", {})
-            want = {"media-tools", "workflow-tools", "computer-use"}
+            want = {"media-tools", "workflow-tools", "analysis-tools"} | (set() if skip_desktop else {"computer-use"})
             rows.append(_row("claude:.mcp.json", "PASS" if want <= set(servers) else "FAIL",
                              f"servers: {sorted(servers)}" + ("" if want <= set(servers) else f" (missing {sorted(want - set(servers))})")))
         except ValueError as exc:
@@ -140,13 +148,21 @@ def check_screen_capture(cfg: AppConfig) -> dict[str, str]:
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     cfg = AppConfig.from_env(project_root=ROOT)
-    rows = check_environment(cfg) + check_servers(args.python) + check_config_files() + [check_screen_capture(cfg)]
+    skip = bool(getattr(args, "skip_desktop", False))
+    rows = check_environment(cfg) + check_servers(args.python) + check_config_files(skip)
+    if skip:
+        # -SkipDesktop: the desktop backend was intentionally not installed. Nothing desktop-related is run,
+        # nothing fails because of it, and desktop control is reported as not set up (never as verified).
+        rows.append(_row("desktop", "SKIP", "skipped by request (--skip-desktop): backend not installed, no desktop checks run"))
+        return {"checks": rows, "desktop_control_verified": False, "desktop_skipped": True, "backend": args.backend,
+                "backend_evidence": "desktop checks skipped by request"}
+    rows.append(check_screen_capture(cfg))
     cu_cmd = args.computer_use_cmd or launch_command(args.backend, args.python)
     live = run_live_check(args.backend, cu_cmd, window_hint=args.window, force=args.force_live)
     for c in live["checks"]:
         rows.append(_row(f"desktop:{c['name']}", c["status"], c["detail"]))
-    return {"checks": rows, "desktop_control_verified": live["desktop_control_verified"], "backend": args.backend,
-            "backend_evidence": BACKENDS[args.backend]["evidence"]}
+    return {"checks": rows, "desktop_control_verified": live["desktop_control_verified"], "desktop_skipped": False,
+            "backend": args.backend, "backend_evidence": BACKENDS[args.backend]["evidence"]}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -155,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--computer-use", choices=sorted(BACKENDS), default="rwarx", dest="backend")
     ap.add_argument("--window", default="CapCut", help="window title substring to look for (default CapCut)")
     ap.add_argument("--force-live", action="store_true", help="attempt live desktop checks even on an unsupported platform")
+    ap.add_argument("--skip-desktop", action="store_true",
+                    help="run no desktop-control or screen-capture checks (use when the backend was intentionally not installed)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--computer-use-cmd", nargs=argparse.REMAINDER, default=None,
                     help="override the launch command; MUST BE THE LAST OPTION (everything after it is the command)")
@@ -169,9 +187,12 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print(f"Backend evidence: {result['backend_evidence']}")
         print(f"FAILED checks: {len(failed)}")
-        print("Desktop control: " + ("VERIFIED on this machine (read-only live checks passed; click/drag/type NOT tested by this tool)."
-                                     if result["desktop_control_verified"]
-                                     else "NOT VERIFIED on this machine."))
+        if result.get("desktop_skipped"):
+            print("Desktop control: SKIPPED by request (not installed, not verified). Editing CapCut requires it.")
+        else:
+            print("Desktop control: " + ("VERIFIED on this machine (read-only live checks passed; click/drag/type NOT tested by this tool)."
+                                         if result["desktop_control_verified"]
+                                         else "NOT VERIFIED on this machine."))
     return 1 if failed else 0
 
 

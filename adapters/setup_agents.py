@@ -24,16 +24,20 @@ from adapters.mcp_probe import probe_stdio_mcp  # noqa: E402
 OPENCODE_SCHEMA_URL = "https://opencode.ai/config.json"
 
 
-def server_commands(python: str, cu_cmd: list[str]) -> dict[str, list[str]]:
-    '''argv for each of the three MCP servers (absolute script paths, so spaces in the path are fine).'''
-    return {
+def server_commands(python: str, cu_cmd: list[str] | None) -> dict[str, list[str]]:
+    '''argv for each MCP server (absolute script paths, so spaces in the path are fine).
+    cu_cmd=None means desktop control is intentionally not installed (-SkipDesktop): no computer-use entry.'''
+    cmds = {
         "media-tools": [python, str(ROOT / "mcp_servers" / "media_tools_server.py")],
         "workflow-tools": [python, str(ROOT / "mcp_servers" / "workflow_tools_server.py")],
-        "computer-use": list(cu_cmd),
+        "analysis-tools": [python, str(ROOT / "mcp_servers" / "analysis_tools_server.py")],
     }
+    if cu_cmd:
+        cmds["computer-use"] = list(cu_cmd)
+    return cmds
 
 
-def build_claude_config(python: str, cu_cmd: list[str], platform: str = sys.platform) -> dict[str, Any]:
+def build_claude_config(python: str, cu_cmd: list[str] | None, platform: str = sys.platform) -> dict[str, Any]:
     servers: dict[str, Any] = {}
     for name, argv in server_commands(python, cu_cmd).items():
         argv = list(argv)
@@ -46,7 +50,7 @@ def build_claude_config(python: str, cu_cmd: list[str], platform: str = sys.plat
     return {"mcpServers": servers}
 
 
-def build_opencode_config(python: str, cu_cmd: list[str], schema: str = "v2") -> dict[str, Any]:
+def build_opencode_config(python: str, cu_cmd: list[str] | None, schema: str = "v2") -> dict[str, Any]:
     cmds = server_commands(python, cu_cmd)
     if schema == "v2":
         servers = {n: {"type": "local", "command": argv, "codemode": False} for n, argv in cmds.items()}
@@ -85,14 +89,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--computer-use-cmd", nargs=argparse.REMAINDER, default=None,
                    help="override the launch command; MUST BE THE LAST OPTION, everything after it is the command, "
                         "e.g. --computer-use-cmd C:\\venv\\Scripts\\python.exe -m opencode_computer_use")
+    p.add_argument("--no-computer-use", action="store_true",
+                   help="do not register the computer-use server (desktop backend intentionally not installed)")
     p.add_argument("--opencode-schema", choices=["v2", "v1"], default="v2",
                    help="v2 = mcp.servers (current docs); v1 = legacy flat mcp.<name>")
     p.add_argument("--no-skill-link", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="print the config instead of writing files")
     args = p.parse_args(argv)
-    cu = args.computer_use_cmd or launch_command(args.backend, args.python)  # [] (flag with no command) falls through
+    cu = None if args.no_computer_use else (args.computer_use_cmd or launch_command(args.backend, args.python))
 
     if args.target == "probe":
+        if cu is None:
+            print("--no-computer-use given: nothing to probe.")
+            return 0
         res = probe_stdio_mcp(cu, timeout=60)
         print(json.dumps({k: v for k, v in res.items() if k != "calls"}, indent=2))
         return 0 if res["ok"] else 1

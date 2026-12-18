@@ -122,11 +122,13 @@ class MediaManager:
             raise ProviderError("media_search", "; ".join(f"{k}: {v}" for k, v in errors.items()))
         return {"query": query.strip(), "media_type": media_type.value, "count": len(results), "cache_hits": hits, "provider_errors": errors, "assets": [a.model_dump(mode="json") for a in results]}
 
-    def get_asset_info(self, provider: str, provider_id: str) -> MediaAsset:
+    def get_asset_info(self, provider: str, provider_id: str, media_type: MediaType | None = None) -> MediaAsset:
         k = provider.strip().lower()
         if k not in self.providers:
             raise ConfigurationError(f"Unknown provider: {provider}")
-        return self.providers[k].get_asset(str(provider_id))
+        if media_type is not None and media_type not in self.providers[k].supported_types:
+            raise ConfigurationError(f"Provider '{provider}' does not offer '{media_type.value}'.")
+        return self.providers[k].get_asset(str(provider_id), media_type)
 
     def download_by_id(self, project_id: str, provider: str, provider_id: str, media_type: MediaType,
                        filename_prefix: str | None = None) -> dict[str, Any]:
@@ -140,10 +142,17 @@ class MediaManager:
             raise ConfigurationError(f"Unknown provider: {provider}")
         if media_type not in self.providers[k].supported_types:
             raise ConfigurationError(f"Provider '{provider}' does not offer '{media_type.value}'.")
-        asset = self.providers[k].get_asset(str(provider_id)).model_copy(update={"media_type": media_type})
+        asset = self.providers[k].get_asset(str(provider_id), media_type).model_copy(update={"media_type": media_type})
         result = self.download_asset(asset, project_id, filename_prefix)
         result["resolved_from"] = "provider_api"
         return result
+
+    @staticmethod
+    def _verification_fields(val: Any) -> dict[str, Any]:
+        '''Manifest fields describing how much was verified. `verified` stays True only for a parsed container
+        (structure/decoded); a header-only check is recorded as such and is NOT called verified.'''
+        return {"verified": bool(val.fully_verified), "fully_verified": bool(val.fully_verified),
+                "verification_level": val.verification_level, "verification_details": val.model_dump(mode="json")}
 
     @staticmethod
     def _sha256_file(path: Path) -> str:
@@ -171,13 +180,14 @@ class MediaManager:
         ext = asset.file_extension if asset.file_extension.startswith(".") else f".{asset.file_extension}"
         dest = target_dir / f"{asset.provider}_{asset.provider_id}_{slug}{ext}"
 
-        existing = self.cache.by_key(asset.canonical_key)
+        existing = self.cache.by_key(asset.record_key)
         if existing and Path(existing.local_path).is_file():
             if Path(existing.local_path).resolve() != dest.resolve():
                 shutil.copy2(existing.local_path, dest)
-            val = validate_media_file(dest, self.config.ffprobe_path)
+            val = validate_media_file(dest, self.config.ffprobe_path, ffmpeg_path=self.config.ffmpeg_path)
             if val.valid:
-                rec = existing.model_copy(update={"local_path": str(dest.resolve()), "verified": True, "verification_details": val.model_dump(mode="json")})
+                rec = existing.model_copy(update={"local_path": str(dest.resolve()), "media_type": asset.media_type,
+                                                  **self._verification_fields(val)})
                 self._save_manifest(project_id, rec)
                 return {"status": "deduplicated_by_key", "downloaded": False, "record": rec.model_dump(mode="json"), "validation": val.model_dump(mode="json")}
 
@@ -204,7 +214,7 @@ class MediaManager:
             tmp.unlink(missing_ok=True)
             raise
 
-        val = validate_media_file(tmp, self.config.ffprobe_path)
+        val = validate_media_file(tmp, self.config.ffprobe_path, ffmpeg_path=self.config.ffmpeg_path)
         if not val.valid:
             tmp.unlink(missing_ok=True)
             raise MediaDownloadError(f"Invalid media downloaded: {'; '.join(val.errors)}")
@@ -222,11 +232,11 @@ class MediaManager:
             tmp.replace(dest)
 
         rec = DownloadedAssetRecord(
-            canonical_key=asset.canonical_key, provider=asset.provider, provider_id=asset.provider_id,
+            canonical_key=asset.record_key, provider=asset.provider, provider_id=asset.provider_id,
             media_type=asset.media_type, title=asset.title, source_url=asset.source_url, download_url=asset.download_url,
             local_path=str(dest.resolve()), sha256=sha, file_size_bytes=size, license=asset.license, author=asset.author,
             duration_seconds=val.duration_seconds or asset.duration_seconds, width=val.width or asset.width,
-            height=val.height or asset.height, verified=True, verification_details=val.model_dump(mode="json"),
+            height=val.height or asset.height, **self._verification_fields(val),
         )
         self.cache.upsert(rec)
         self._save_manifest(project_id, rec)
@@ -235,6 +245,9 @@ class MediaManager:
     def list_project_assets(self, project_id: str) -> dict[str, Any]:
         mf = project_path(self.config.projects_dir, project_id) / "assets_manifest.json"
         if not mf.is_file():
-            return {"project_id": project_id, "count": 0, "assets": []}
+            return {"project_id": project_id, "count": 0, "assets": [], "fully_verified_count": 0, "partially_verified": []}
         data = json.loads(mf.read_text(encoding="utf-8"))
-        return {"project_id": project_id, "count": len(data.get("assets", [])), "assets": data.get("assets", [])}
+        assets = data.get("assets", [])
+        partial = [a.get("local_path") for a in assets if not a.get("fully_verified")]
+        return {"project_id": project_id, "count": len(assets), "assets": assets,
+                "fully_verified_count": len(assets) - len(partial), "partially_verified": partial}
