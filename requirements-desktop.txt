@@ -1,0 +1,10 @@
+# Desktop-control backend for Windows (rwarx/opencode-computer-use), pinned to the commit that was reviewed
+# (2026-12-13, "Fix desktop input safety and capture regressions"). It requires mcp>=2.0, which the main
+# requirements.txt allows, so both install into the SAME virtual environment.
+#
+# Extras: ocr  = RapidOCR (computer_find_text / computer_wait_for_text / computer_click_text; large download)
+#         uia  = Windows UI Automation tree (computer_ui_tree / computer_find_element)
+# Without an extra, the tools that need it return "ERROR (...)" text. Basic control needs neither.
+# Not yet tested by this project on Windows; Python 3.11 or 3.12 is recommended (onnxruntime wheel
+# availability for newer Pythons was not checked).
+opencode-computer-use[ocr,uia] @ git+https://github.com/rwarx/opencode-computer-use@846ecfe697f5f1c132019ecc9fcd34a8f4e2f54f

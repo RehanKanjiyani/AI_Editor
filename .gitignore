@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.env
+# Generated per machine by adapters/setup_agents.py (contain absolute local paths)
+opencode.json
+.mcp.json
+.claude/skills/
+.opencode/skills/
+workspace/*
+!workspace/.gitkeep
