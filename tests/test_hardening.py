@@ -306,9 +306,11 @@ def test_sfx_insertion_rejects_missing_wrong_type_and_blocked(tmp_path):
     with pytest.raises(P.PlanError, match="timeline_start is required"):
         AS.sfx_plan_item(plan, _sfx_file(tmp_path), None)
     blocked = {"blockers": ["licence restricts commercial use"], "suggested": {"timeline_start": 1.0, "out_s": 0.5}}
-    with pytest.raises(P.PlanError, match="blocking"):
+    with pytest.raises(P.PlanError, match="blocked"):
         AS.sfx_plan_item(plan, _sfx_file(tmp_path), blocked)
-    assert AS.sfx_plan_item(plan, _sfx_file(tmp_path), blocked, allow_blocked=True).role == "sfx"
+    with pytest.raises(P.PlanError, match="override_reason"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), blocked, allow_blocked=True)
+    assert AS.sfx_plan_item(plan, _sfx_file(tmp_path), blocked, allow_blocked=True, override_reason="licence cleared by email").role == "sfx"
 
 
 def test_slot_for_snaps_to_proposed_slots_or_makes_a_custom_one(tmp_path):
@@ -561,3 +563,199 @@ def test_revision_after_critique_yields_steps_for_exactly_what_changed(tmp_path)
     assert ("c2", "trim_clip") in refs and ("s1", "add_sfx") in refs and refs[-1][1] == "re_export"
     assert not any(r[0] == "c1" for r in refs), "unchanged clips produce no steps"
     assert all(s["expected_observation"] for s in steps), "every step says what must be seen before it counts"
+
+
+# ------------------------------------------------------------------ edge case 1: export evidence is re-verified
+import os
+
+
+def _export_with_evidence(wf, pid, *, shot_after_file=True):
+    '''Begin an export op, write the exported file, take + attach a screenshot. Returns (op, export_path, evidence_abs_path).'''
+    op = wf.begin_export_operation(pid, "exports/final.mp4")
+    time.sleep(0.05)
+    exp = wf.project_dir(pid) / "exports" / "final.mp4"
+    if shot_after_file:
+        shutil.copy(TINY_AV, exp)
+        time.sleep(0.05)
+    shot = _shot(wf, pid)
+    if not shot_after_file:
+        time.sleep(0.05)
+        shutil.copy(TINY_AV, exp)
+    wf.verify_operation(pid, op.operation_id, "CapCut export dialog shows finished", [shot["relative_path"]])
+    return op, exp, wf.project_dir(pid) / shot["relative_path"]
+
+
+@needs_ffprobe
+def test_evidence_captured_after_export_finished_is_accepted(tmp_path):
+    wf, pid = _at_export_stage(tmp_path)
+    op, exp, _ = _export_with_evidence(wf, pid)
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert res["export_verified"], res["problems"]
+
+
+@needs_ffprobe
+def test_evidence_deleted_after_operation_verification_is_rejected(tmp_path):
+    wf, pid = _at_export_stage(tmp_path)
+    op, exp, ev = _export_with_evidence(wf, pid)
+    ev.unlink()
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert not res["export_verified"]
+    msg = " ".join(res["problems"])
+    assert "no longer exists" in msg and "capture_screen" in msg and "verify_edit_operation" in msg
+    assert wf.load_project(pid).export_record.verified is False
+
+
+@needs_ffprobe
+def test_evidence_captured_before_export_file_finished_writing_is_rejected(tmp_path):
+    wf, pid = _at_export_stage(tmp_path)
+    op, exp, ev = _export_with_evidence(wf, pid, shot_after_file=False)     # screenshot first, file written later
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert not res["export_verified"] and any("BEFORE the exported file finished writing" in p and "capture a new screenshot" in p for p in res["problems"])
+    # the same file touched again after a valid screenshot (export still being written) is also rejected
+    wf2, pid2 = _at_export_stage(tmp_path / "second")
+    op2, exp2, ev2 = _export_with_evidence(wf2, pid2)
+    later = ev2.stat().st_mtime + 5
+    os.utime(exp2, (later, later))
+    res2 = wf2.verify_project_export(pid2, exp2, stable_seconds=0, export_operation_id=op2.operation_id)
+    assert not res2["export_verified"] and any("BEFORE the exported file finished writing" in p for p in res2["problems"])
+    # recapturing evidence after the file is final fixes it
+    time.sleep(0.05)
+    fresh = _shot(wf, pid, "final")
+    wf.verify_operation(pid, op.operation_id, "export finished", [fresh["relative_path"]])
+    assert wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)["export_verified"]
+
+
+@needs_ffprobe
+def test_evidence_outside_project_directory_is_rejected(tmp_path):
+    wf, pid = _at_export_stage(tmp_path)
+    op, exp, ev = _export_with_evidence(wf, pid)
+    outside = tmp_path / "elsewhere.png"
+    shutil.copy(ev, outside)
+    st = wf.load_project(pid)
+    next(o for o in st.operations if o.operation_id == op.operation_id).evidence_files = [str(outside)]      # tampered/absolute path
+    wf._save(st)
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert not res["export_verified"] and any("outside the project directory" in p for p in res["problems"])
+
+
+@needs_ffprobe
+def test_evidence_symlink_pointing_outside_project_and_unreadable_image_are_rejected(tmp_path):
+    wf, pid = _at_export_stage(tmp_path)
+    op, exp, ev = _export_with_evidence(wf, pid)
+    # unreadable: file is no longer a valid image
+    ev.write_bytes(b"not an image")
+    now = time.time() + 5
+    os.utime(ev, (now, now))
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert not res["export_verified"] and any("not a readable image" in p for p in res["problems"])
+    # symlink inside the project that resolves outside it
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"x")
+    ev.unlink()
+    ev.symlink_to(outside)
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert not res["export_verified"] and any("outside the project directory" in p for p in res["problems"])
+
+
+# ------------------------------------------------------------------ edge case 2: SFX placement revalidated at insertion
+def _eval_at(plan, t=1.5, **asset):
+    return AS.evaluate_sfx(_sfx_asset(**asset), {"duration_seconds": 1.0, "approx_rms_db": -20}, {"time": t, "kind": "whoosh", "query": "whoosh", "reason": "cut"}, plan)
+
+
+def test_safe_evaluation_then_unsafe_custom_position_over_unmuted_source_audio_is_rejected(tmp_path):
+    plan = _sfx_plan(tmp_path, with_speech=True)               # clip c3 (3.0-4.5s) keeps its source audio
+    ev = _eval_at(plan, 1.5)
+    assert not ev["blockers"] and ev["recommended"], "the evaluation for its own slot was safe"
+    with pytest.raises(P.PlanError, match="overlaps speech/source audio at 3.00-4.50"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), ev, timeline_start=3.2)
+    with pytest.raises(P.PlanError, match="final interval"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), ev, timeline_start=2.7, out_s=0.5)   # starts before the clip but runs into it
+
+
+def test_dialogue_and_voiceover_intervals_are_checked_too(tmp_path):
+    plan = _sfx_plan(tmp_path)
+    vo = tmp_path / "vo.mp3"; vo.write_bytes(b"0" * 20)
+    plan.audio.append(P.PlanAudio(id="v1", role="voiceover", source=P.AudioSource(kind="file", path=str(vo)), out_s=1.0, timeline_start=0.2))
+    ev = _eval_at(plan, 3.0)
+    with pytest.raises(P.PlanError, match="overlaps speech"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), ev, timeline_start=0.5, out_s=0.5)
+    assert AS.sfx_plan_item(plan, _sfx_file(tmp_path), ev, timeline_start=1.3, out_s=0.5).timeline_start == 1.3     # just after the voiceover ends at 1.2
+
+
+def test_safe_evaluation_and_safe_custom_position_are_accepted_and_music_lowers_volume(tmp_path):
+    plan = _sfx_plan(tmp_path, with_speech=True, with_music=True)
+    ev = _eval_at(plan, 1.5)
+    item = AS.sfx_plan_item(plan, _sfx_file(tmp_path), ev, timeline_start=1.7)
+    assert item.timeline_start == 1.7 and item.overrides == [] and item.volume_db <= AS.SFX_BASE_DB - 2.0
+    explicit = AS.sfx_plan_item(plan, _sfx_file(tmp_path), ev, timeline_start=1.7, volume_db=-4)
+    assert explicit.volume_db == -4.0, "an explicit volume is respected"
+
+
+def test_clamped_end_of_edit_interval_is_what_gets_checked(tmp_path):
+    plan = _sfx_plan(tmp_path, with_speech=True)
+    ev = _eval_at(plan, 1.5)
+    with pytest.raises(P.PlanError, match="overlaps speech"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), ev, timeline_start=4.2, out_s=1.0)   # runs off the end; clamped to 4.2-4.5, still inside c3
+
+
+def test_licence_blocker_survives_a_custom_position_but_position_blockers_are_rederived(tmp_path):
+    plan = _sfx_plan(tmp_path, with_speech=True)
+    nc = _eval_at(plan, 1.5, license="https://creativecommons.org/licenses/by-nc/3.0/")
+    assert [d["code"] for d in nc["blocker_details"]] == ["licence_non_commercial"]
+    with pytest.raises(P.PlanError, match="licence restricts commercial use"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), nc, timeline_start=1.7)          # a safe position does not clear a licence blocker
+    over_speech = _eval_at(plan, 3.2)
+    assert [d["code"] for d in over_speech["blocker_details"]] == ["speech_overlap"]
+    assert AS.sfx_plan_item(plan, _sfx_file(tmp_path), over_speech, timeline_start=1.7).role == "sfx", "moving out of speech clears the speech blocker"
+    # an old-style evaluation without codes keeps every blocker (cannot tell which depended on position)
+    legacy = {"blockers": ["something blocked it"], "suggested": {"timeline_start": 1.7, "out_s": 0.5}}
+    with pytest.raises(P.PlanError, match="something blocked it"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), legacy, timeline_start=1.9)
+
+
+def test_reviewed_override_is_recorded_in_the_plan_with_reason(tmp_path):
+    plan = _sfx_plan(tmp_path, with_speech=True)
+    nc = _eval_at(plan, 1.5, license="https://creativecommons.org/licenses/by-nc/3.0/")
+    with pytest.raises(P.PlanError, match="override_reason"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), nc, allow_blocked=True)
+    with pytest.raises(P.PlanError, match="override_reason"):
+        AS.sfx_plan_item(plan, _sfx_file(tmp_path), nc, allow_blocked=True, override_reason="   ")
+    item = AS.sfx_plan_item(plan, _sfx_file(tmp_path), nc, timeline_start=3.2, out_s=0.5, allow_blocked=True, override_reason="owner granted a commercial licence")
+    (ov,) = item.overrides
+    assert ov["reason"] == "owner granted a commercial licence" and ov["final_interval"] == [3.2, 3.7] and ov["at"]
+    assert any("licence" in b for b in ov["blockers"]) and any("overlaps speech" in b for b in ov["blockers"])
+    new = P.revise_plan(plan, [{"op": "add_audio", "audio": item.model_dump(mode="json")}])
+    assert new.audio[-1].overrides[0]["reason"] == "owner granted a commercial licence"
+    P.save_plan(tmp_path, new, "t")
+    assert P.load_plan(tmp_path).audio[-1].overrides[0]["blockers"] == ov["blockers"], "the record survives saving and loading"
+    # allow_blocked on an unblocked placement records nothing
+    clean = AS.sfx_plan_item(plan, _sfx_file(tmp_path), _eval_at(plan, 1.5), allow_blocked=True, override_reason="not needed")
+    assert clean.overrides == []
+
+
+def test_mcp_add_sfx_applies_insertion_time_checks_and_records_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIVE_WORKSPACE_DIR", str(tmp_path / "ws"))
+    from mcp_servers import analysis_tools_server as an, workflow_tools_server as wfs
+    from core.analysis.common import analysis_dir, write_json
+    for mod in (an, wfs):
+        monkeypatch.setattr(mod, "_WF", None)
+    wfs.init_edit_project("Demo", "brief", project_id="demo")
+    pdir = tmp_path / "ws" / "projects" / "demo"
+    src = pdir / "assets/footage/a.mp4"; src.write_bytes(b"0" * 100)
+    plan = P.EditPlan(project_id="demo", target=P.Target(resolution="72x128", duration_seconds=4.0))
+    plan.clips = [P.PlanClip(id="c1", source_path=str(src), in_s=0, out_s=2.0), P.PlanClip(id="c2", source_path=str(src), in_s=0, out_s=2.0, mute_source_audio=False)]
+    P.ripple(plan); P.save_plan(pdir, plan, "t")
+    fx = pdir / "assets/sfx"; fx.mkdir(parents=True, exist_ok=True)
+    rec = _sfx_file(fx)
+    ev = _eval_at(plan, 1.0)
+    assert not ev["blockers"]
+    write_json(analysis_dir(pdir) / "audio_candidates.json", {"freesound:7:sfx": {"record": rec, "evaluation": ev}})
+    bad = an.add_sfx_to_plan("demo", "freesound:7:sfx", timeline_start=2.5)
+    assert bad["ok"] is False and "overlaps speech" in str(bad) and P.load_plan(pdir).revision == 1 and not P.load_plan(pdir).audio
+    no_reason = an.add_sfx_to_plan("demo", "freesound:7:sfx", timeline_start=2.5, allow_blocked=True)
+    assert no_reason["ok"] is False and "override_reason" in str(no_reason) and not P.load_plan(pdir).audio
+    ok = an.add_sfx_to_plan("demo", "freesound:7:sfx", timeline_start=2.5, allow_blocked=True, override_reason="effect is meant to mask a mic pop")
+    assert ok["ok"] and ok["audio"]["overrides"][0]["reason"] == "effect is meant to mask a mic pop"
+    assert P.load_plan(pdir).audio[0].overrides[0]["final_interval"][0] == 2.5
+    safe = an.add_sfx_to_plan("demo", "freesound:7:sfx", timeline_start=0.8)
+    assert safe["ok"] and safe["audio"]["overrides"] == []

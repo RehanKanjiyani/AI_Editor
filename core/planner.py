@@ -81,6 +81,7 @@ class PlanAudio(_Strict):
     duck_under: list[str] = Field(default_factory=list)  # ids/roles of audio this should sit below
     reason: str = ""
     attribution: dict[str, Any] | None = None
+    overrides: list[dict[str, Any]] = Field(default_factory=list)   # reviewed overrides of blockers: {blockers, reason, at}
 
     @property
     def duration(self) -> float | None:

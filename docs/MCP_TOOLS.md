@@ -538,7 +538,7 @@ evaluate_audio_asset(media_type=sfx, slot_time=...) and add it with add_sfx_to_p
 
 Insert an evaluated sound effect (from evaluate_audio_asset with media_type=sfx) into the plan as role=sfx at timeline_start (default: the evaluation's suggestion),
 with the suggested trim and volume unless overridden. Rejects: an unevaluated or missing asset, a non-sfx asset, a time outside the edit, an invalid trim, and evaluations
-with blockers (speech overlap, non-commercial licence) unless allow_blocked=true after review. Creates a new draft plan revision; the plan needs re-approval.
+with blockers unless allow_blocked=true AND override_reason after review (both are recorded on the plan item as `overrides`). The final interval is re-checked at insertion against dialogue, voiceover and every clip whose source audio is unmuted, so a custom timeline_start cannot place an effect over speech even if the evaluation was safe; blockers that do not depend on position (e.g. a non-commercial licence) always carry over. Creates a new draft plan revision; the plan needs re-approval.
 
 | Parameter | Type | Required |
 |---|---|---|
@@ -549,6 +549,7 @@ with blockers (speech overlap, non-commercial licence) unless allow_blocked=true
 | `out_s` | number | no |
 | `volume_db` | number | no |
 | `allow_blocked` | boolean | no |
+| `override_reason` | string | no |
 
 ### `critique_export`
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any
 from core.analysis import text as T
+from datetime import datetime, timezone
 from pathlib import Path
 from core.planner import AudioSource, EditPlan, PlanAudio, PlanError
 
@@ -202,6 +203,7 @@ def evaluate_sfx(asset: dict[str, Any], analysis: dict[str, Any] | None, slot: d
     reasons: list[str] = []
     warnings: list[str] = []
     blockers: list[str] = []
+    details: list[dict[str, str]] = []     # coded blockers: position-dependent ones (speech_overlap, outside_edit) are re-derived at insertion
     if kind is None:
         warnings.append(f"slot kind {slot.get('kind')!r} is not one of {sorted(SFX_KINDS)}; character scored from the slot query only")
     # --- character: what the uploader says the sound is vs what this slot needs (metadata, not listening)
@@ -255,6 +257,7 @@ def evaluate_sfx(asset: dict[str, Any], analysis: dict[str, Any] | None, slot: d
         start_t = round(max(0.0, t - 0.02), 3)
     if t < 0 or (total and t > total):
         blockers.append(f"slot time {t:.2f}s is outside the edit (0-{total:.2f}s)")
+        details.append({"code": "outside_edit", "message": blockers[-1]})
     # --- mix: speech and music overlap
     end_t = start_t + (suggested_len or 0.5)
     voice = [iv for iv in _voice_intervals(plan) if iv[0] < end_t and iv[1] > start_t]
@@ -264,6 +267,7 @@ def evaluate_sfx(asset: dict[str, Any], analysis: dict[str, Any] | None, slot: d
     if voice:
         comps["mix"] = 0.0
         blockers.append(f"the effect would overlap speech at {start_t:.2f}-{end_t:.2f}s")
+        details.append({"code": "speech_overlap", "message": blockers[-1]})
     elif music:
         comps["mix"] = 0.85
         vol = SFX_BASE_DB - 2.0
@@ -295,6 +299,7 @@ def evaluate_sfx(asset: dict[str, Any], analysis: dict[str, Any] | None, slot: d
         comps["licence"] = 0.0
         flags.append("non_commercial")
         blockers.append("licence restricts commercial use")
+        details.append({"code": "licence_non_commercial", "message": blockers[-1]})
     public_domain = "zero" in lic or "cc0" in flat or "publicdomain" in flat
     if not public_domain and ("by" in lic.split() or "attribution" in lic or "creativecommons" in flat or "ccby" in flat):
         flags.append("attribution_required")
@@ -312,33 +317,44 @@ def evaluate_sfx(asset: dict[str, Any], analysis: dict[str, Any] | None, slot: d
         warnings.append("not measured: the preview has not been downloaded and analysed")
     score = sum(SFX_WEIGHTS[k] * comps[k] for k in SFX_WEIGHTS)
     return {"score": round(score, 3), "components": {k: round(v, 3) for k, v in comps.items()}, "reasons": reasons, "warnings": warnings,
-            "blockers": blockers, "recommended": score >= SFX_RECOMMEND_AT and not blockers and comps["character"] >= 0.5,
+            "blockers": blockers, "blocker_details": details, "recommended": score >= SFX_RECOMMEND_AT and not blockers and comps["character"] >= 0.5,
             "slot": {k: slot.get(k) for k in ("time", "kind", "reason", "query", "max_duration")},
             "suggested": {"timeline_start": start_t, "in_s": in_s, "out_s": round(in_s + (suggested_len or max_d), 3), "volume_db": round(vol, 1),
                           "fade_in": 0.0, "fade_out": 0.05 if (suggested_len or 0) > 0.3 else 0.0},
             "licence_flags": flags, "attribution": attribution_text(asset), "evaluated_with_audio_analysis": analysis is not None}
 
 
+POSITION_DEPENDENT_BLOCKERS = {"speech_overlap", "outside_edit"}
+
+
 def sfx_plan_item(plan: EditPlan, asset_record: dict[str, Any], evaluation: dict[str, Any] | None = None, *, timeline_start: float | None = None,
                   in_s: float | None = None, out_s: float | None = None, volume_db: float | None = None, item_id: str | None = None,
-                  allow_blocked: bool = False) -> PlanAudio:
+                  allow_blocked: bool = False, override_reason: str | None = None) -> PlanAudio:
     '''Build the PlanAudio for a chosen, downloaded sound effect. Explicit arguments override the evaluation's suggestion.
 
-    Raises PlanError for: a missing/unreadable asset, a non-SFX asset, a time outside the edit, a trim that is not inside
-    the sound or not positive, and (unless allow_blocked) an evaluation that recorded blockers such as speech overlap or a
-    non-commercial licence. The caller adds the result with the add_audio plan operation, so it is validated again there.
+    The final interval (start, trim, clamping at the end of the edit) is recomputed HERE and re-checked against everything that
+    produces speech: dialogue/voiceover audio and every clip whose source audio is not muted. An evaluation that was safe for its
+    proposed time therefore does not make a different custom position safe. Evaluation blockers that do not depend on position
+    (e.g. a non-commercial licence) always carry over, whatever timeline_start is. Raises PlanError for a missing/unreadable or
+    non-SFX asset, a time outside the edit, an invalid trim, speech overlap, and any carried-over blocker.
+
+    allow_blocked=True is a reviewed override of those blockers and REQUIRES override_reason; both are written into the returned
+    item's `overrides` so the plan keeps a record of what was overridden and why.
     '''
     path = asset_record.get("local_path")
     if not path or not Path(path).is_file():
         raise PlanError(f"the SFX asset file is missing: {path!r}. Download it again (evaluate_audio_asset with media_type=sfx).")
     if str(asset_record.get("media_type")) not in ("sfx", "MediaType.SFX"):
         raise PlanError(f"asset was downloaded as {asset_record.get('media_type')!r}, not sfx; download it as an SFX first.")
+    if allow_blocked and not (override_reason and override_reason.strip()):
+        raise PlanError("allow_blocked needs override_reason: say why the blocker is acceptable; it is recorded in the plan.")
     sug = (evaluation or {}).get("suggested", {})
     t = timeline_start if timeline_start is not None else sug.get("timeline_start")
     if t is None:
         raise PlanError("timeline_start is required (no evaluation suggestion available).")
+    t = float(t)
     total = plan.total_duration
-    if not (0.0 <= float(t) <= total):
+    if not (0.0 <= t <= total):
         raise PlanError(f"timeline_start {t} is outside the edit (0-{total:.2f}s).")
     a_in = float(in_s if in_s is not None else sug.get("in_s", 0.0))
     dur = asset_record.get("duration_seconds")
@@ -352,24 +368,39 @@ def sfx_plan_item(plan: EditPlan, asset_record: dict[str, Any], evaluation: dict
         raise PlanError(f"invalid trim: in_s={a_in}, out_s={a_out}")
     if dur and a_out > dur + 0.05:
         raise PlanError(f"out_s {a_out:.2f}s is beyond the end of the sound ({dur:.2f}s).")
-    if float(t) + (a_out - a_in) > total + 0.05:
-        a_out = round(a_in + (total - float(t)), 3)
+    if t + (a_out - a_in) > total + 0.05:
+        a_out = round(a_in + (total - t), 3)
         if a_out <= a_in:
             raise PlanError("the effect would start at the very end of the edit and have no room to play.")
-    blockers = (evaluation or {}).get("blockers") or []
-    if blockers and not allow_blocked:
-        raise PlanError("evaluation recorded blocking problems: " + "; ".join(blockers) + ". Choose another sound/time, or pass allow_blocked after review.")
+    end_t = t + (a_out - a_in)                                   # the FINAL interval that will be placed on the timeline
+    problems: list[str] = []
+    ev_details = (evaluation or {}).get("blocker_details")
+    if ev_details is None:       # evaluation without codes: cannot tell which blockers were position-dependent, so keep them all
+        problems += list((evaluation or {}).get("blockers") or [])
+    else:
+        problems += [d["message"] for d in ev_details if d["code"] not in POSITION_DEPENDENT_BLOCKERS]
+    voice = [iv for iv in _voice_intervals(plan) if iv[0] < end_t and iv[1] > t]
+    if voice:
+        problems.append(f"the effect's final interval {t:.2f}-{end_t:.2f}s overlaps speech/source audio at "
+                        f"{voice[0][0]:.2f}-{voice[0][1]:.2f}s: move it, or mute that clip's source audio in the plan first")
+    if problems and not allow_blocked:
+        raise PlanError("blocked: " + "; ".join(problems) + ". Choose another sound/time, or pass allow_blocked with override_reason after review.")
+    vol = float(volume_db if volume_db is not None else sug.get("volume_db", SFX_BASE_DB))
+    if volume_db is None and any(iv[0] < end_t and iv[1] > t for iv in _music_intervals(plan, total)):
+        vol = min(vol, SFX_BASE_DB - 2.0)                         # music under the final position: keep the effect sitting in the mix
     n = sum(1 for a in plan.audio if a.role == "sfx") + 1
     ids = {a.id for a in plan.audio}
-    while (item_id or f"s{n}") in ids and item_id is None:
+    while item_id is None and f"s{n}" in ids:
         n += 1
     slot = (evaluation or {}).get("slot") or {}
+    overrides = [{"blockers": problems, "reason": override_reason.strip(), "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  "final_interval": [round(t, 3), round(end_t, 3)]}] if (allow_blocked and problems) else []
     return PlanAudio(id=item_id or f"s{n}", role="sfx", source=AudioSource(kind="asset", path=path, asset_key=asset_record.get("canonical_key")),
-                     in_s=a_in, out_s=round(a_out, 3), timeline_start=round(float(t), 3),
-                     volume_db=float(volume_db if volume_db is not None else sug.get("volume_db", SFX_BASE_DB)),
+                     in_s=a_in, out_s=round(a_out, 3), timeline_start=round(t, 3), volume_db=vol,
                      fade_in=float(sug.get("fade_in", 0.0)), fade_out=float(sug.get("fade_out", 0.0)),
                      reason="; ".join(filter(None, [slot.get("reason"), *(evaluation or {}).get("reasons", [])[:1]])),
-                     attribution={"text": (evaluation or {}).get("attribution"), "flags": (evaluation or {}).get("licence_flags", [])})
+                     attribution={"text": (evaluation or {}).get("attribution"), "flags": (evaluation or {}).get("licence_flags", [])},
+                     overrides=overrides)
 
 
 def slot_for(plan: EditPlan, slot_time: float, slot_kind: str | None = None, reference: dict[str, Any] | None = None) -> dict[str, Any]:

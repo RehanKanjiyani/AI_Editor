@@ -451,17 +451,17 @@ def suggest_sfx(project_id: str, slot_time: float, slot_kind: str | None = None,
 @mcp.tool()
 @guarded
 def add_sfx_to_plan(project_id: str, canonical_key: str, timeline_start: float | None = None, in_s: float | None = None, out_s: float | None = None,
-                    volume_db: float | None = None, allow_blocked: bool = False) -> dict[str, Any]:
+                    volume_db: float | None = None, allow_blocked: bool = False, override_reason: str | None = None) -> dict[str, Any]:
     '''Insert an evaluated sound effect (from evaluate_audio_asset with media_type=sfx) into the plan as role=sfx at timeline_start (default: the evaluation's suggestion),
     with the suggested trim and volume unless overridden. Rejects: an unevaluated or missing asset, a non-sfx asset, a time outside the edit, an invalid trim, and evaluations
-    with blockers (speech overlap, non-commercial licence) unless allow_blocked=true after review. Creates a new draft plan revision; the plan needs re-approval.'''
+    with blockers unless allow_blocked=true AND override_reason after review (both are recorded on the plan item as `overrides`). The final interval is re-checked at insertion against dialogue, voiceover and every clip whose source audio is unmuted, so a custom timeline_start cannot place an effect over speech even if the evaluation was safe; blockers that do not depend on position (e.g. a non-commercial licence) always carry over. Creates a new draft plan revision; the plan needs re-approval.'''
     pdir = _pdir(project_id)
     data = read_json(analysis_dir(pdir) / "audio_candidates.json", {}) or {}
     if canonical_key not in data:
         raise KeyError(f"{canonical_key} (run evaluate_audio_asset with media_type=sfx first)")
     plan = P.load_plan(pdir)
     ent = data[canonical_key]
-    item = AS.sfx_plan_item(plan, ent["record"], ent["evaluation"], timeline_start=timeline_start, in_s=in_s, out_s=out_s, volume_db=volume_db, allow_blocked=allow_blocked)
+    item = AS.sfx_plan_item(plan, ent["record"], ent["evaluation"], timeline_start=timeline_start, in_s=in_s, out_s=out_s, volume_db=volume_db, allow_blocked=allow_blocked, override_reason=override_reason)
     new = P.revise_plan(plan, [{"op": "add_audio", "audio": item.model_dump(mode="json")}], note=f"added sfx {canonical_key} at {item.timeline_start}s")
     P.save_plan(pdir, new)
     return {"ok": True, "revision": new.revision, "audio": item.model_dump(mode="json"), "validation": _validate(pdir, new),

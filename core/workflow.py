@@ -18,6 +18,7 @@ EVIDENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 # call must have been taken recently.
 DIRECT_EVIDENCE_MAX_AGE_SECONDS = 600.0
 CLOCK_SLACK_SECONDS = 2.0
+EVIDENCE_ORDER_TOLERANCE_SECONDS = 0.05   # filesystem timestamp granularity only; no clock-skew allowance
 EXPORT_FILE_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
 
@@ -364,6 +365,46 @@ class WorkflowManager:
         except (OSError, ValueError, KeyError):
             return set()
 
+    def _export_evidence_problems(self, pid: str, evidence_files: Sequence[str], export_file: Path) -> list[str]:
+        '''Re-check, at export verification time, the screenshots attached to the export operation: each must still exist, be a
+        readable non-empty image and lie inside the project, and at least one must have been captured AFTER the exported file
+        finished being written (its last-modified time), not merely after the operation was created.'''
+        problems: list[str] = []
+        proj = self.project_dir(pid).resolve()
+        written_at = export_file.stat().st_mtime if export_file.is_file() else None
+        valid: list[tuple[str, float]] = []
+        for f in evidence_files:
+            p = Path(f)
+            p = (p if p.is_absolute() else proj / p).resolve()
+            try:
+                p.relative_to(proj)
+            except ValueError:
+                problems.append(f"Evidence file {f} is outside the project directory ({proj}). Capture the export-complete screen again with "
+                                "capture_screen (it saves inside the project) and re-verify the export operation with that file.")
+                continue
+            if not p.is_file():
+                problems.append(f"Evidence file {f} no longer exists. Capture the export-complete screen again with capture_screen and "
+                                "re-verify the export operation (verify_edit_operation) with the new file.")
+                continue
+            try:
+                if p.stat().st_size == 0:
+                    raise ValueError("file is empty")
+                if p.suffix.lower() in EVIDENCE_IMAGE_SUFFIXES:
+                    with Image.open(p) as im:
+                        im.verify()
+            except Exception as exc:
+                problems.append(f"Evidence file {f} is not a readable image ({exc}). Capture the export-complete screen again with "
+                                "capture_screen and re-verify the export operation with the new file.")
+                continue
+            valid.append((f, p.stat().st_mtime))
+        if written_at is not None and valid and not any(m >= written_at - EVIDENCE_ORDER_TOLERANCE_SECONDS for _, m in valid):
+            problems.append("Every evidence screenshot was captured BEFORE the exported file finished writing (file last written "
+                            f"{datetime.fromtimestamp(written_at).astimezone().isoformat(timespec='seconds')}; newest screenshot "
+                            f"{datetime.fromtimestamp(max(m for _, m in valid)).astimezone().isoformat(timespec='seconds')}). Wait until CapCut "
+                            "reports the export finished, capture a new screenshot with capture_screen, and re-verify the export "
+                            "operation with it (verify_edit_operation).")
+        return problems
+
     def verify_project_export(self, pid: str, export_path: str | Path, min_duration_seconds: float | None = None,
                               max_duration_seconds: float | None = None, require_audio: bool = False,
                               stable_seconds: float = 1.0, provenance: str = "capcut",
@@ -418,6 +459,7 @@ class WorkflowManager:
                     problems.append("The export operation has no screenshot evidence: capture the export-complete state "
                                     "and attach it with verify_edit_operation.")
                 evidence_files = list(op.evidence_files)
+                problems += self._export_evidence_problems(pid, evidence_files, path)
                 if not op.expected_destination:
                     problems.append("The export operation has no structured destination (recorded before this check existed); "
                                     "record a new one with begin_export_operation.")
