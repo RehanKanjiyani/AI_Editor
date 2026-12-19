@@ -121,6 +121,10 @@ class EditOperation(BaseModel):
     invalidated: bool = False
     invalidated_reason: str | None = None
     plan_item: str | None = None  # id of the edit-plan clip/audio/text item this operation carries out
+    # Structured data for export operations (never parsed back out of `description`): where the export dialog was told
+    # to write, resolved to an absolute path when the operation began. kind is "file" or "directory".
+    expected_destination: str | None = None
+    expected_destination_kind: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

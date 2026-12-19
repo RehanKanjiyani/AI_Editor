@@ -10,35 +10,41 @@ import copy
 import re
 from pathlib import Path
 from typing import Any, Literal
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from core.analysis.common import analysis_dir, now_iso, read_json, write_json
 
 SCHEMA_VERSION = 1
+
+
+class _Strict(BaseModel):
+    '''Plan items reject unknown fields, so a typo in an operation ("volume" for "volume_db") is an error, not silently dropped.'''
+    model_config = ConfigDict(extra="forbid")
+
 TOL = 0.02  # seconds
 
 
-class Crop(BaseModel):
+class Crop(_Strict):
     mode: Literal["none", "fill_crop", "fit"] = "none"
     center_x: float = 0.5
     center_y: float = 0.5
-    scale: float = 1.0
+    scale: float = Field(default=1.0, gt=0)
     note: str | None = None
 
 
-class Transition(BaseModel):
+class Transition(_Strict):
     type: Literal["cut", "dissolve", "fade_black", "other"] = "cut"
     duration: float = 0.0
     capcut_name: str | None = None  # the transition's name as seen in CapCut's panel; unknown until observed
 
 
-class PlanClip(BaseModel):
+class PlanClip(_Strict):
     id: str
     clip_id: str | None = None
     source_path: str
     in_s: float
     out_s: float
     timeline_start: float = 0.0
-    speed: float = 1.0
+    speed: float = Field(default=1.0, gt=0)
     transition_in: Transition = Field(default_factory=Transition)
     crop: Crop = Field(default_factory=Crop)
     mute_source_audio: bool = True
@@ -55,14 +61,14 @@ class PlanClip(BaseModel):
         return self.timeline_start + self.duration
 
 
-class AudioSource(BaseModel):
+class AudioSource(_Strict):
     kind: Literal["asset", "clip_audio", "file"] = "asset"
     path: str | None = None
     clip_id: str | None = None
     asset_key: str | None = None
 
 
-class PlanAudio(BaseModel):
+class PlanAudio(_Strict):
     id: str
     role: Literal["music", "sfx", "dialogue", "voiceover"]
     source: AudioSource
@@ -85,7 +91,7 @@ class PlanAudio(BaseModel):
         return None if self.out_s is None else self.timeline_start + (self.out_s - self.in_s)
 
 
-class PlanText(BaseModel):
+class PlanText(_Strict):
     id: str
     kind: Literal["caption", "title", "overlay"] = "caption"
     text: str
@@ -98,7 +104,7 @@ class PlanText(BaseModel):
     reason: str = ""
 
 
-class Target(BaseModel):
+class Target(_Strict):
     duration_seconds: float | None = None
     aspect_ratio: str = "9:16"
     resolution: str = "1080x1920"
@@ -343,67 +349,98 @@ def _find(items: list[Any], iid: str, what: str) -> Any:
     raise PlanError(f"no {what} with id {iid!r}")
 
 
+def _modified(item: Any, changes: Any, what: str) -> Any:
+    '''A NEW validated instance of item's model with `changes` applied. Pydantic runs on the merged data, so coerced values
+    (a string "-6" for volume_db becomes the float -6.0, a nested dict becomes its model) are what gets stored; the
+    original item is untouched, so a failure here cannot leave a half-edited plan behind.'''
+    if not isinstance(changes, dict) or not changes:
+        raise PlanError(f"changes for {what} must be a non-empty object")
+    fields = type(item).model_fields
+    for k in changes:
+        if k == "id" or k not in fields:
+            raise PlanError(f"cannot change {k!r} on {what} (changeable: {sorted(f for f in fields if f != 'id')})")
+    return type(item).model_validate({**item.model_dump(), **changes})
+
+
+def _swap(items: list[Any], old: Any, new_item: Any) -> None:
+    items[items.index(old)] = new_item
+
+
+def _int(v: Any, what: str) -> int:
+    if isinstance(v, bool) or (isinstance(v, float) and not v.is_integer()):
+        raise PlanError(f"{what} must be an integer, got {v!r}")
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise PlanError(f"{what} must be an integer, got {v!r}") from None
+
+
 def revise_plan(plan: EditPlan, operations: list[dict[str, Any]], note: str | None = None) -> EditPlan:
-    '''Apply operations atomically (all or none). Ops: set_trim, move_clip, remove_clip, insert_clip, replace_clip,
-    set_speed, set_transition, set_crop, add_audio, set_audio, remove_audio, add_text, set_text, remove_text,
-    set_target, set_mute.'''
+    '''Apply operations atomically (all or none) to a COPY; the passed plan is never modified. Every edited item is replaced
+    by a freshly validated model instance. Ops: set_trim, set_speed, set_mute, set_transition, set_crop, move_clip,
+    remove_clip, insert_clip, replace_clip, add_audio, set_audio, remove_audio, add_text, set_text, remove_text, set_target.'''
+    if not isinstance(operations, list) or not operations:
+        raise PlanError("operations must be a non-empty list")
     new = copy.deepcopy(plan)
     for op in operations:
-        kind = op.get("op")
+        kind = op.get("op") if isinstance(op, dict) else None
         try:
             if kind == "set_trim":
                 c = _find(new.clips, op["id"], "clip")
-                c.in_s, c.out_s = float(op.get("in_s", c.in_s)), float(op.get("out_s", c.out_s))
+                _swap(new.clips, c, _modified(c, {k: op[k] for k in ("in_s", "out_s") if k in op}, "clip"))
             elif kind == "set_speed":
-                _find(new.clips, op["id"], "clip").speed = float(op["speed"])
+                c = _find(new.clips, op["id"], "clip")
+                _swap(new.clips, c, _modified(c, {"speed": op["speed"]}, "clip"))
+            elif kind == "set_mute":
+                c = _find(new.clips, op["id"], "clip")
+                _swap(new.clips, c, _modified(c, {"mute_source_audio": op["mute"]}, "clip"))
+            elif kind == "set_transition":
+                c = _find(new.clips, op["id"], "clip")
+                _swap(new.clips, c, _modified(c, {"transition_in": op["transition"]}, "clip"))
+            elif kind == "set_crop":
+                c = _find(new.clips, op["id"], "clip")
+                _swap(new.clips, c, _modified(c, {"crop": op["crop"]}, "clip"))
             elif kind == "move_clip":
                 c = _find(new.clips, op["id"], "clip")
+                pos = _int(op["position"], "position")
                 new.clips.remove(c)
-                new.clips.insert(max(0, min(len(new.clips), int(op["position"]))), c)
+                new.clips.insert(max(0, min(len(new.clips), pos)), c)
             elif kind == "remove_clip":
                 new.clips.remove(_find(new.clips, op["id"], "clip"))
             elif kind in ("insert_clip", "replace_clip"):
                 data = {k: v for k, v in op.items() if k not in ("op", "position", "id_to_replace")}
                 nc = PlanClip.model_validate(data)
                 if kind == "replace_clip":
-                    old = _find(new.clips, op["id_to_replace"], "clip")
-                    new.clips[new.clips.index(old)] = nc
+                    _swap(new.clips, _find(new.clips, op["id_to_replace"], "clip"), nc)
                 else:
-                    new.clips.insert(int(op.get("position", len(new.clips))), nc)
-            elif kind == "set_transition":
-                _find(new.clips, op["id"], "clip").transition_in = Transition.model_validate(op["transition"])
-            elif kind == "set_crop":
-                _find(new.clips, op["id"], "clip").crop = Crop.model_validate(op["crop"])
-            elif kind == "set_mute":
-                _find(new.clips, op["id"], "clip").mute_source_audio = bool(op["mute"])
+                    new.clips.insert(_int(op.get("position", len(new.clips)), "position"), nc)
             elif kind == "add_audio":
                 new.audio.append(PlanAudio.model_validate(op["audio"]))
             elif kind == "set_audio":
                 a = _find(new.audio, op["id"], "audio item")
-                for k, v in op["changes"].items():
-                    if k == "id" or not hasattr(a, k):
-                        raise PlanError(f"cannot change {k!r} on audio item")
-                    setattr(a, k, v)
-                PlanAudio.model_validate(a.model_dump())
+                _swap(new.audio, a, _modified(a, op["changes"], "audio item"))
             elif kind == "remove_audio":
                 new.audio.remove(_find(new.audio, op["id"], "audio item"))
             elif kind == "add_text":
                 new.text.append(PlanText.model_validate(op["text"]))
             elif kind == "set_text":
                 x = _find(new.text, op["id"], "text item")
-                for k, v in op["changes"].items():
-                    if k == "id" or not hasattr(x, k):
-                        raise PlanError(f"cannot change {k!r} on text item")
-                    setattr(x, k, v)
-                PlanText.model_validate(x.model_dump())
+                _swap(new.text, x, _modified(x, op["changes"], "text item"))
             elif kind == "remove_text":
                 new.text.remove(_find(new.text, op["id"], "text item"))
             elif kind == "set_target":
                 new.target = Target.model_validate({**new.target.model_dump(), **op["target"]})
             else:
                 raise PlanError(f"unknown operation {kind!r}")
-        except (KeyError, ValidationError, ValueError) as exc:
+        except PlanError as exc:
             raise PlanError(f"operation {op!r} failed: {exc}") from None
+        except (KeyError, ValidationError, ValueError, TypeError, AttributeError) as exc:
+            raise PlanError(f"operation {op!r} failed: {exc}") from None
+    for what, items in (("clip", new.clips), ("audio", new.audio), ("text", new.text)):
+        ids = [i.id for i in items]
+        dup = sorted({i for i in ids if ids.count(i) > 1})
+        if dup:
+            raise PlanError(f"duplicate {what} id(s) after revision: {dup}")
     ripple(new)
     new.revision = plan.revision + 1
     new.status = "draft"  # any change needs re-approval

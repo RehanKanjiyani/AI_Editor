@@ -8,7 +8,7 @@ real desktop. It does not test mouse clicks, drags, scrolling or typing: see doc
 "Acceptance test in CapCut".
 '''
 from __future__ import annotations
-import argparse, importlib, json, platform, shutil, subprocess, sys, tempfile
+import argparse, importlib, json, platform, subprocess, sys, tempfile
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +29,10 @@ EXPECTED_TOOLS = {
                        "record_operation_recovery", "verify_ui_change", "begin_export_operation", "verify_export",
                        "audit_project_workspace"},
     "analysis-tools": {"analysis_status", "analyze_reference_video", "get_reference_profile", "index_footage", "get_footage_index",
-                       "make_contact_sheet", "annotate_footage", "import_transcript", "transcribe_clip", "search_footage",
+                       "make_contact_sheet", "annotate_footage", "mark_shots_inspected", "get_annotation_coverage", "import_transcript", "transcribe_clip", "search_footage",
                        "select_clips", "build_edit_plan", "get_edit_plan", "validate_edit_plan", "revise_edit_plan",
                        "approve_edit_plan", "get_capcut_steps", "suggest_music", "evaluate_audio_asset", "add_music_to_plan",
-                       "suggest_sfx_slots", "critique_export", "apply_critique_corrections", "get_critique"},
+                       "suggest_sfx_slots", "suggest_sfx", "add_sfx_to_plan", "critique_export", "apply_critique_corrections", "get_critique"},
 }
 SERVER_SCRIPTS = {"media-tools": "media_tools_server.py", "workflow-tools": "workflow_tools_server.py",
                   "analysis-tools": "analysis_tools_server.py"}

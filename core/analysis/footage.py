@@ -6,7 +6,6 @@ originated from, so any analysis result can be traced back to its original media
 objective (cuts, exposure, sharpness, motion, duplicates). SEMANTIC content (subjects, actions, framing) comes from
 annotations written by whichever model or person looked at the thumbnails; nothing here depends on one AI provider.
 '''
-import json
 from pathlib import Path
 from typing import Any
 from PIL import Image, ImageDraw
@@ -16,6 +15,69 @@ from core.analysis.common import analysis_dir, fingerprint, now_iso, read_json, 
 SCHEMA_VERSION = 1
 BLOCKING_FLAGS = ("black", "too_dark", "overexposed", "blurry")
 DUP_HAMMING = 6
+FULL_COVER_FRACTION = 0.5   # annotations must span at least this much of a shot for it to count as annotated
+DUP_TOLERANCE_S = 0.05
+SHEET_COLS, SHEET_PER_PAGE, TILE_W = 4, 12, 200
+
+
+def _ov(a0: float, a1: float, b0: float, b1: float) -> float:
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def _union_cover(ranges: list[tuple[float, float]], s0: float, s1: float) -> float:
+    '''Seconds of [s0, s1] covered by the union of ranges.'''
+    clipped = sorted((max(a, s0), min(b, s1)) for a, b in ranges if min(b, s1) > max(a, s0))
+    total, cur_end = 0.0, s0
+    for a, b in clipped:
+        a = max(a, cur_end)
+        if b > a:
+            total += b - a
+            cur_end = b
+    return total
+
+
+def shot_status(clip: dict[str, Any], shot: dict[str, Any]) -> dict[str, Any]:
+    '''Inspection state of one shot. Visual inspection is recorded ONLY by annotations (what was seen) or an explicit
+    "nothing relevant" mark; transcripts say what was spoken, not what was looked at, and technical metrics never count.'''
+    s0, s1 = shot["start"], shot["end"]
+    anns = [a for a in clip.get("annotations", []) if _ov(a["start"], a["end"], s0, s1) > 0.0]
+    cover = _union_cover([(a["start"], a["end"]) for a in anns], s0, s1) / max(1e-6, s1 - s0)
+    mark = (clip.get("inspected") or {}).get(str(shot["index"]))
+    if anns and cover >= FULL_COVER_FRACTION:
+        status = "annotated"
+    elif mark and not anns:
+        status = "inspected_nothing_relevant"
+    elif anns:
+        status = "partially_annotated"
+    else:
+        status = "uninspected"
+    return {"index": shot["index"], "start": s0, "end": s1, "status": status, "annotation_ids": [a["id"] for a in anns],
+            "annotated_fraction": round(cover, 2), "usable": bool(shot.get("usable")), "flags": list(shot.get("flags") or []),
+            "inspection_note": (mark or {}).get("note"), "needs_inspection": bool(shot.get("usable")) and status in ("uninspected", "partially_annotated")}
+
+
+def annotation_coverage(index: dict[str, Any], clip_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+    '''Which shots have been looked at. `complete` is true only when every USABLE shot is annotated or explicitly marked
+    as showing nothing relevant. Unusable shots (black, too dark, ...) are reported but do not need inspection.'''
+    clips = index.get("clips", {})
+    if clip_id is not None:
+        if clip_id not in clips:
+            raise KeyError(f"Unknown clip_id {clip_id!r}.")
+        clips = {clip_id: clips[clip_id]}
+    per_clip, nxt = [], []
+    tot = {"shots": 0, "usable_shots": 0, "annotated": 0, "partially_annotated": 0, "inspected_nothing_relevant": 0, "uninspected": 0}
+    for c in clips.values():
+        rows = [shot_status(c, sh) for sh in c.get("shots", [])]
+        counts = {k: sum(1 for r in rows if r["status"] == k and r["usable"]) for k in ("annotated", "partially_annotated", "inspected_nothing_relevant", "uninspected")}
+        per_clip.append({"clip_id": c["clip_id"], "path": c["path"], "usable": c.get("usable"), "shots": rows, **counts,
+                         "complete": all(not r["needs_inspection"] for r in rows)})
+        tot["shots"] += len(rows)
+        tot["usable_shots"] += sum(1 for r in rows if r["usable"])
+        for k, v in counts.items():
+            tot[k] += v
+        nxt += [{"clip_id": c["clip_id"], "shot_index": r["index"], "start": r["start"], "end": r["end"], "status": r["status"]} for r in rows if r["needs_inspection"]]
+    return {"totals": tot, "complete": not nxt, "remaining": len(nxt), "next_to_inspect": nxt[:limit], "clips": per_clip,
+            "note": "Only annotations and explicit nothing-relevant marks count as inspection; thumbnails existing, metrics and transcripts do not."}
 
 
 class FootageIndex:
@@ -58,7 +120,7 @@ class FootageIndex:
         info = S.probe(p, self.ffprobe)
         rec: dict[str, Any] = {"clip_id": clip_id, "path": str(p.resolve()), "paths": [str(p.resolve())], "sha256": fp["sha256"],
                                "size_bytes": fp["size_bytes"], "indexed_at": now_iso(), "probe": info, "flags": [], "limitations": [],
-                               "annotations": [], "transcript": None, "shots": [], "manifest": self._manifest_entry(fp["sha256"], p)}
+                               "annotations": [], "inspected": {}, "transcript": None, "shots": [], "manifest": self._manifest_entry(fp["sha256"], p)}
         rel = None
         try:
             rel = p.resolve().relative_to(self.project_dir.resolve()).as_posix()
@@ -175,13 +237,29 @@ class FootageIndex:
         data["duplicates"] = dups
 
     # ------------------------------------------------------------------ annotations & transcripts
-    def annotate(self, clip_id: str, start: float, end: float, description: str, tags: list[str] | None = None,
+    def annotate(self, clip_id: str, start: float | None = None, end: float | None = None, description: str = "", tags: list[str] | None = None,
                  subjects: list[str] | None = None, actions: list[str] | None = None, framing: str | None = None,
-                 quality_note: str | None = None, author: str = "agent") -> dict[str, Any]:
+                 quality_note: str | None = None, author: str = "agent", shot_index: int | None = None,
+                 annotation_id: str | None = None) -> dict[str, Any]:
+        '''Record what is visible in a range of a clip.
+
+        shot_index links the annotation to a shot (start/end default to that shot's range). The record stores the shots its
+        range overlaps and the source file. An identical annotation (same range within 0.05 s and same description) is NOT
+        added twice: the existing one is returned with duplicate=True. annotation_id updates that annotation in place
+        (keeping its id, recording an edit) instead of adding another one.
+        '''
         data = self.load()
         clip = data["clips"].get(clip_id)
         if not clip:
             raise KeyError(f"Unknown clip_id {clip_id!r}; call index_footage first.")
+        if shot_index is not None:
+            shot = next((x for x in clip["shots"] if x["index"] == shot_index), None)
+            if shot is None:
+                raise ValueError(f"clip {clip_id} has no shot {shot_index} (shots: {[x['index'] for x in clip['shots']]}).")
+            start = shot["start"] if start is None else start
+            end = shot["end"] if end is None else end
+        if start is None or end is None:
+            raise ValueError("Give start and end (seconds in the source clip) or a shot_index.")
         dur = clip.get("duration_seconds")
         if end <= start or start < 0 or (dur and end > dur + 0.05):
             raise ValueError(f"Annotation range {start}-{end}s must satisfy 0 <= start < end <= clip duration ({dur}).")
@@ -189,12 +267,60 @@ class FootageIndex:
             raise ValueError("framing must be one of: good, ok, poor.")
         if not description.strip():
             raise ValueError("description is required (what is actually visible in this range).")
-        ann = {"id": f"a{len(clip['annotations']) + 1}", "start": start, "end": end, "description": description.strip(),
-               "tags": list(tags or []), "subjects": list(subjects or []), "actions": list(actions or []), "framing": framing,
-               "quality_note": quality_note, "author": author, "added_at": now_iso(), "source_path": clip["path"]}
-        clip["annotations"].append(ann)
+        desc = description.strip()
+        norm = " ".join(desc.lower().split())
+        existing = clip["annotations"]
+        if annotation_id is None:
+            for a in existing:
+                if abs(a["start"] - start) <= DUP_TOLERANCE_S and abs(a["end"] - end) <= DUP_TOLERANCE_S and " ".join(a["description"].lower().split()) == norm:
+                    return {**a, "duplicate": True}
+        shots = [x["index"] for x in clip["shots"] if _ov(start, end, x["start"], x["end"]) > DUP_TOLERANCE_S]
+        fields = {"start": start, "end": end, "description": desc, "tags": list(tags or []), "subjects": list(subjects or []), "actions": list(actions or []),
+                  "framing": framing, "quality_note": quality_note, "shots": shots, "source_path": clip["path"]}
+        if annotation_id is not None:
+            ann = next((a for a in existing if a["id"] == annotation_id), None)
+            if ann is None:
+                raise KeyError(f"No annotation {annotation_id!r} on clip {clip_id}.")
+            ann.update(fields)
+            ann["author"], ann["updated_at"] = author, now_iso()
+            ann["revisions"] = int(ann.get("revisions", 0)) + 1
+            ann["duplicate"] = False
+        else:
+            ann = {"id": f"a{1 + max([int(a['id'][1:]) for a in existing if a['id'][1:].isdigit()] or [0])}", **fields,
+                   "author": author, "added_at": now_iso(), "duplicate": False}
+            existing.append(ann)
+        marks = clip.setdefault("inspected", {})
+        for i in shots:           # a real annotation supersedes a "nothing relevant" mark on the same shot
+            marks.pop(str(i), None)
         self._save(data)
         return ann
+
+    def mark_inspected(self, clip_id: str, shot_indices: list[int], note: str, author: str = "agent") -> dict[str, Any]:
+        '''Record that these shots WERE looked at and show nothing relevant (note says what they show instead).
+        Different from uninspected shots. Refused for shots that already have annotations (they are inspected).'''
+        if not note or len(note.strip()) < 3:
+            raise ValueError("note is required: say briefly what these shots show (e.g. 'empty corridor, no people').")
+        data = self.load()
+        clip = data["clips"].get(clip_id)
+        if not clip:
+            raise KeyError(f"Unknown clip_id {clip_id!r}.")
+        by_idx = {x["index"]: x for x in clip["shots"]}
+        bad = [i for i in shot_indices if i not in by_idx]
+        if bad or not shot_indices:
+            raise ValueError(f"Unknown shot index(es) {bad or shot_indices} for clip {clip_id} (shots: {sorted(by_idx)}).")
+        marks = clip.setdefault("inspected", {})
+        done, skipped = [], []
+        for i in dict.fromkeys(shot_indices):
+            if shot_status(clip, by_idx[i])["annotation_ids"]:
+                skipped.append({"shot_index": i, "reason": "already annotated"})
+                continue
+            marks[str(i)] = {"note": note.strip(), "author": author, "at": now_iso()}
+            done.append(i)
+        self._save(data)
+        return {"clip_id": clip_id, "marked": done, "skipped": skipped}
+
+    def coverage(self, clip_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+        return annotation_coverage(self.load(), clip_id, limit)
 
     def set_transcript(self, clip_id: str, segments: list[dict[str, Any]], backend: str) -> dict[str, Any]:
         data = self.load()
@@ -205,33 +331,73 @@ class FootageIndex:
         return {"clip_id": clip_id, "segments": len(segments)}
 
     # ------------------------------------------------------------------ views
-    def contact_sheet(self, clip_id: str, cols: int = 4) -> Path:
-        '''One image of every shot's keyframe with index and time, so a model/person can look at the clip cheaply.'''
-        clip = self.load()["clips"].get(clip_id)
-        if not clip:
+    def contact_sheet_page(self, clip_id: str | None = None, page: int = 1, per_page: int = SHEET_PER_PAGE, cols: int = SHEET_COLS,
+                           only_uninspected: bool = False) -> dict[str, Any]:
+        '''One page of a contact sheet. Shots are ordered (clip order, then shot index) and EVERY indexed shot of the scope gets a
+        tile (a shot without a keyframe gets a labelled placeholder), split into pages of `per_page`; nothing is dropped. Each
+        tile is labelled with its clip id, shot number and source-time range, and its inspection status. With clip_id=None the
+        scope is the whole project. only_uninspected=True lists just the usable shots that still need inspection: that set shrinks
+        as you annotate, so keep asking for page 1.'''
+        if page < 1 or per_page < 1 or cols < 1:
+            raise ValueError("page, per_page and cols must be >= 1.")
+        index = self.load()
+        clips = index["clips"]
+        if clip_id is not None and clip_id not in clips:
             raise KeyError(f"Unknown clip_id {clip_id!r}.")
-        tiles = []
-        for s in clip["shots"][:48]:
-            tp = Path(s.get("thumbnail", ""))
+        scope = [clips[clip_id]] if clip_id else list(clips.values())
+        entries = []
+        for c in scope:
+            for sh in c["shots"]:
+                st = shot_status(c, sh)
+                if only_uninspected and not st["needs_inspection"]:
+                    continue
+                entries.append((c, sh, st))
+        if not entries:
+            raise S.AnalysisError("No shots to show" + (" (everything usable has been inspected)." if only_uninspected else ": index footage first."))
+        total_pages = (len(entries) + per_page - 1) // per_page
+        if page > total_pages:
+            raise ValueError(f"page {page} is beyond the last page ({total_pages}).")
+        chunk = entries[(page - 1) * per_page: page * per_page]
+        tiles, listing = [], []
+        for c, sh, st in chunk:
+            tp = Path(sh.get("thumbnail") or "")
             tp = tp if tp.is_absolute() else self.project_dir / tp
-            if tp.is_file():
+            if sh.get("thumbnail") and tp.is_file():
                 with Image.open(tp) as im:
-                    tile = im.convert("RGB").resize((160, int(160 * im.height / im.width)))
-                d = ImageDraw.Draw(tile)
-                d.rectangle([0, 0, 118, 12], fill=(0, 0, 0))
-                d.text((2, 0), f"#{s['index']} {s['start']:.1f}-{s['end']:.1f}s", fill=(255, 255, 255))
-                tiles.append(tile)
-        if not tiles:
-            raise S.AnalysisError("No keyframes available for this clip.")
+                    body = im.convert("RGB").resize((TILE_W, max(1, int(TILE_W * im.height / im.width))))
+            else:
+                body = Image.new("RGB", (TILE_W, int(TILE_W * 9 / 16)), (60, 20, 20))
+                ImageDraw.Draw(body).text((8, 8), "no keyframe extracted", fill=(255, 200, 200))
+            tile = Image.new("RGB", (TILE_W, body.height + 26), (0, 0, 0))
+            tile.paste(body, (0, 26))
+            d = ImageDraw.Draw(tile)
+            tag = {"annotated": "ANNOTATED", "inspected_nothing_relevant": "SEEN-NOTHING", "partially_annotated": "PARTIAL", "uninspected": "TO INSPECT"}[st["status"]]
+            if not st["usable"]:
+                tag = "UNUSABLE " + ",".join(st["flags"])[:14]
+            d.text((3, 1), f"{c['clip_id']} shot #{sh['index']}", fill=(255, 255, 255))
+            d.text((3, 13), f"{sh['start']:.2f}-{sh['end']:.2f}s  {tag}", fill=(255, 220, 120))
+            tiles.append(tile)
+            listing.append({"clip_id": c["clip_id"], "shot_index": sh["index"], "start": sh["start"], "end": sh["end"], "source_path": c["path"],
+                            "status": st["status"], "usable": st["usable"], "flags": st["flags"]})
         th = max(t.height for t in tiles)
-        rows = (len(tiles) + cols - 1) // cols
-        sheet = Image.new("RGB", (cols * 160, rows * th), (20, 20, 20))
+        ncols = min(cols, len(tiles))
+        rows = (len(tiles) + ncols - 1) // ncols
+        sheet = Image.new("RGB", (ncols * TILE_W, rows * th), (20, 20, 20))
         for i, t in enumerate(tiles):
-            sheet.paste(t, ((i % cols) * 160, (i // cols) * th))
-        out = self.thumbs / clip_id / "contact_sheet.jpg"
+            sheet.paste(t, ((i % ncols) * TILE_W, (i // ncols) * th))
+        scope_name = clip_id or "all_clips"
+        out = self.thumbs / "_sheets" / f"{scope_name}{'_todo' if only_uninspected else ''}_p{page:03d}.jpg"
         out.parent.mkdir(parents=True, exist_ok=True)
         sheet.save(out, quality=85)
-        return out
+        nxt = page + 1 if page < total_pages else None
+        return {"path": str(out), "page": page, "total_pages": total_pages, "per_page": per_page, "shots_on_page": len(chunk), "total_shots": len(entries),
+                "next_page": nxt, "tiles": listing, "scope": scope_name, "only_uninspected": only_uninspected,
+                "next_call": (f"make_contact_sheet(clip_id={clip_id!r}, page={nxt}, only_uninspected={only_uninspected})" if nxt else
+                              "last page: annotate what you saw, then check get_annotation_coverage")}
+
+    def contact_sheet(self, clip_id: str, cols: int = SHEET_COLS, page: int = 1, per_page: int = SHEET_PER_PAGE) -> Path:
+        '''Path of one page of a clip's contact sheet (all pages exist; see contact_sheet_page for paging data).'''
+        return Path(self.contact_sheet_page(clip_id, page, per_page, cols)["path"])
 
     def summary(self, clip_id: str | None = None) -> dict[str, Any]:
         data = self.load()
@@ -239,7 +405,8 @@ class FootageIndex:
             return {"clip_id": c["clip_id"], "path": c["path"], "duration_seconds": c.get("duration_seconds"), "usable": c.get("usable"),
                     "unusable_reasons": c.get("unusable_reasons"), "shots": len(c.get("shots", [])),
                     "usable_shots": sum(1 for s in c.get("shots", []) if s.get("usable")), "has_audio": (c.get("audio") or {}).get("has_audio"),
-                    "annotations": len(c.get("annotations", [])), "has_transcript": bool(c.get("transcript")), "flags": c.get("flags"),
+                    "annotations": len(c.get("annotations", [])),
+                    "uninspected_usable_shots": sum(1 for sh in c.get("shots", []) if shot_status(c, sh)["needs_inspection"]), "has_transcript": bool(c.get("transcript")), "flags": c.get("flags"),
                     "provider": (c.get("manifest") or {}).get("provider"), "limitations": c.get("limitations")}
         if clip_id:
             c = data["clips"].get(clip_id)

@@ -22,9 +22,8 @@ from core.analysis.footage import FootageIndex
 from core.analysis.reference import analyze_reference
 from core.config import AppConfig
 from core.critique import apply_corrections, critique_export as run_critique
-from core.errors import WorkflowStateError
 from core.media_manager import MediaManager
-from core.models import MediaType, WorkflowStage
+from core.models import MediaType
 from core.workflow import WorkflowManager
 from mcp_servers.common import guarded
 from mcp_servers.stdio_fallback import create_mcp_server
@@ -151,18 +150,45 @@ def get_footage_index(project_id: str, clip_id: str | None = None) -> dict[str, 
 
 @mcp.tool()
 @guarded
-def make_contact_sheet(project_id: str, clip_id: str) -> dict[str, Any]:
-    '''Write one image of every shot's keyframe (with shot number and times) and return its path. Look at it (image Read) and then call annotate_footage.'''
-    return {"ok": True, "contact_sheet": str(_index(project_id).contact_sheet(clip_id))}
+def make_contact_sheet(project_id: str, clip_id: str | None = None, page: int = 1, per_page: int = 12, only_uninspected: bool = False) -> dict[str, Any]:
+    '''Write ONE PAGE of a contact sheet and return its image path plus paging data. Every indexed shot is covered across pages (nothing is dropped): shots are ordered by
+    clip then shot number, `per_page` tiles per page, each tile labelled with clip id, shot number, source-time range and inspection status. clip_id=None covers the whole
+    project. Response: page, total_pages, next_page (null on the last page), next_call, and `tiles` (clip_id, shot_index, start, end, source_path, status). Look at the image,
+    then annotate_footage (shot_index=...) for what you SEE, or mark_shots_inspected for shots that show nothing relevant. only_uninspected=true shows just usable shots still
+    needing inspection; that set shrinks as you work, so keep requesting page 1. Check get_annotation_coverage to know when everything has been looked at.'''
+    res = _index(project_id).contact_sheet_page(clip_id, page, per_page, only_uninspected=only_uninspected)
+    return {"ok": True, "contact_sheet": res["path"], **res}
 
 
 @mcp.tool()
 @guarded
-def annotate_footage(project_id: str, clip_id: str, start: float, end: float, description: str, tags: list[str] | None = None, subjects: list[str] | None = None,
-                     actions: list[str] | None = None, framing: str | None = None, quality_note: str | None = None) -> dict[str, Any]:
-    '''Record what is actually visible in a time range of a clip (description required). framing: good | ok | poor. This is the evidence the selector uses
-    for relevance; file names and titles are NOT. Write only what you can see in the thumbnails or preview.'''
-    return {"ok": True, "annotation": _index(project_id).annotate(clip_id, start, end, description, tags, subjects, actions, framing, quality_note)}
+def annotate_footage(project_id: str, clip_id: str, start: float | None = None, end: float | None = None, description: str = "", tags: list[str] | None = None,
+                     subjects: list[str] | None = None, actions: list[str] | None = None, framing: str | None = None, quality_note: str | None = None,
+                     shot_index: int | None = None, annotation_id: str | None = None) -> dict[str, Any]:
+    '''Record what is actually visible in a time range of a clip (description required). Give start+end (seconds in the SOURCE clip) or a shot_index (range defaults to
+    that shot). The annotation is linked to the clip, its source file and the shots it overlaps. framing: good | ok | poor. An identical annotation is not added twice
+    (returns the existing one with duplicate=true); pass annotation_id to correct an existing annotation in place. This is the evidence the selector uses for relevance;
+    file names, titles and image metrics are NOT. Write only what you can see in the thumbnails or preview; never describe a shot you have not looked at.'''
+    ann = _index(project_id).annotate(clip_id, start, end, description, tags, subjects, actions, framing, quality_note, shot_index=shot_index, annotation_id=annotation_id)
+    return {"ok": True, "annotation": ann, "duplicate": bool(ann.get("duplicate")), "coverage": _index(project_id).coverage(clip_id, limit=5)["totals"]}
+
+
+@mcp.tool()
+@guarded
+def mark_shots_inspected(project_id: str, clip_id: str, shot_indices: list[int], note: str) -> dict[str, Any]:
+    '''Record that you LOOKED at these shots (contact sheet or preview) and they show nothing relevant, with a note saying what they show instead. This is different
+    from uninspected shots: it makes coverage complete without inventing a description. Use annotate_footage when the shot does show something. Shots that already have
+    annotations are skipped. Never mark shots you have not looked at.'''
+    res = _index(project_id).mark_inspected(clip_id, shot_indices, note)
+    return {"ok": True, **res, "coverage": _index(project_id).coverage(clip_id, limit=5)["totals"]}
+
+
+@mcp.tool()
+@guarded
+def get_annotation_coverage(project_id: str, clip_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+    '''Which shots have been inspected: per shot annotated | partially_annotated | inspected_nothing_relevant | uninspected (unusable shots are listed but need no inspection).
+    `complete` is true only when every usable shot is annotated or explicitly marked. `next_to_inspect` lists what to look at next (clip, shot, time range).'''
+    return {"ok": True, **_index(project_id).coverage(clip_id, limit)}
 
 
 @mcp.tool()
@@ -337,21 +363,32 @@ def suggest_music(project_id: str, limit: int = 5) -> dict[str, Any]:
 
 @mcp.tool()
 @guarded
-def evaluate_audio_asset(project_id: str, provider: str, provider_id: str, media_type: str = "music") -> dict[str, Any]:
-    '''Download the asset's provider preview (resolved by id from the provider API), measure it (tempo, onsets, loudness, clipping) and score it against the plan: duration, tempo vs
-    reference, how many planned cuts fall on beats (with a suggested start offset), mood, speech conflict, licence. Result is stored for add_music_to_plan.'''
+def evaluate_audio_asset(project_id: str, provider: str, provider_id: str, media_type: str = "music", slot_time: float | None = None,
+                         slot_kind: str | None = None) -> dict[str, Any]:
+    '''Download the asset's provider preview (resolved by id from the provider API), measure it (tempo, onsets, loudness, clipping) and score it against the plan.
+    media_type=music: duration, tempo vs reference, cuts on beats (with a suggested start offset), mood, speech conflict, licence; use add_music_to_plan next.
+    media_type=sfx: REQUIRES slot_time (seconds on the edit timeline; slot_kind whoosh|hit|pop optional): scores sound character, duration, timing/attack alignment,
+    overlap with speech and music, repetition, licence, technical quality, and returns a suggested placement/trim/volume, blockers and attribution; use add_sfx_to_plan next.
+    Stored for the add_* tools. Nothing is added to the plan here.'''
     pdir = _pdir(project_id)
     mt = MediaType(media_type.strip().lower())
     if mt not in (MediaType.MUSIC, MediaType.SFX):
         raise ValueError("media_type must be music or sfx.")
+    plan = P.load_plan(pdir)
+    slot = None
+    if mt == MediaType.SFX:
+        if slot_time is None:
+            raise ValueError("slot_time is required for sfx (call suggest_sfx_slots for proposed times).")
+        slot = AS.slot_for(plan, float(slot_time), slot_kind, _reference(pdir))
     _, _ = _need_ff()
     dl = _mm().download_by_id(project_id, provider, provider_id, mt)
     rec = dl["record"]
     prof = A.analyze_audio(rec["local_path"], _wf().config.ffmpeg_path, True)
     asset = _mm().get_asset_info(provider, provider_id, mt).model_dump(mode="json")
-    plan = P.load_plan(pdir)
-    ev = AS.evaluate_music(asset, prof, plan, _reference(pdir), AS.music_queries(plan.brief, _reference(pdir), plan)["moods"]) if mt == MediaType.MUSIC else \
-        {"score": None, "reasons": [], "warnings": [], "attribution": AS.attribution_text(asset), "licence_flags": [], "suggested_in_seconds": 0.0}
+    if mt == MediaType.MUSIC:
+        ev = AS.evaluate_music(asset, prof, plan, _reference(pdir), AS.music_queries(plan.brief, _reference(pdir), plan)["moods"])
+    else:
+        ev = AS.evaluate_sfx(asset, prof, slot, plan, asset_key=rec["canonical_key"])
     store = analysis_dir(pdir) / "audio_candidates.json"
     data = read_json(store, {}) or {}
     data[rec["canonical_key"]] = {"record": rec, "evaluation": ev, "onsets": prof.get("onsets"), "bpm": prof.get("bpm"), "evaluated_at": now_iso()}
@@ -369,6 +406,8 @@ def add_music_to_plan(project_id: str, canonical_key: str) -> dict[str, Any]:
     if canonical_key not in data:
         raise KeyError(f"{canonical_key} (run evaluate_audio_asset first)")
     plan = P.load_plan(pdir)
+    if str(data[canonical_key]["record"].get("media_type")) != "music":
+        raise ValueError(f"{canonical_key} was evaluated as {data[canonical_key]['record'].get('media_type')}, not music; use add_sfx_to_plan for effects.")
     item = AS.music_plan_item(plan, data[canonical_key]["record"], data[canonical_key]["evaluation"])
     new = P.revise_plan(plan, [{"op": "add_audio", "audio": item.model_dump(mode="json")}], note=f"added music {canonical_key}")
     P.save_plan(pdir, new)
@@ -378,10 +417,55 @@ def add_music_to_plan(project_id: str, canonical_key: str) -> dict[str, Any]:
 @mcp.tool()
 @guarded
 def suggest_sfx_slots(project_id: str) -> dict[str, Any]:
-    '''Propose where sound effects could be placed (transitions, hard cuts, text appearing), skipping speech, with a search query for each. Then search_audio (media-tools,
-    audio_kind=sfx), evaluate_audio_asset(media_type=sfx), and add via revise_edit_plan add_audio with role=sfx.'''
+    '''Propose where sound effects could be placed (transitions, hard cuts, text appearing), skipping speech, with a search query for each. Then suggest_sfx (search + metadata ranking for one slot),
+    evaluate_audio_asset(media_type=sfx, slot_time=...), and add_sfx_to_plan. Slots are proposals only; nothing is added automatically.'''
     pdir = _pdir(project_id)
     return {"ok": True, "slots": AS.sfx_slots(P.load_plan(pdir), _reference(pdir))}
+
+
+@mcp.tool()
+@guarded
+def suggest_sfx(project_id: str, slot_time: float, slot_kind: str | None = None, limit: int = 5) -> dict[str, Any]:
+    '''Search Freesound for effects for ONE placement slot (a time from suggest_sfx_slots, or any time in the edit; slot_kind whoosh|hit|pop) and rank them from provider
+    metadata only: character match, duration fit, licence, repetition and speech/music overlap at that time. Nothing is downloaded or added. Confirm a candidate with
+    evaluate_audio_asset(media_type=sfx, slot_time=...) and add it with add_sfx_to_plan. Results with `blockers` (speech overlap, non-commercial licence) are listed but not recommended.'''
+    pdir = _pdir(project_id)
+    plan = P.load_plan(pdir)
+    slot = AS.slot_for(plan, float(slot_time), slot_kind, _reference(pdir))
+    res = _mm().search(slot["query"], MediaType.SFX, None, max(limit * 2, 8), None, None, float(slot.get("max_duration") or 1.5) * 4)
+    seen, cands = set(), []
+    for a in res["assets"]:
+        if (a["provider"], a["provider_id"]) in seen:
+            continue
+        seen.add((a["provider"], a["provider_id"]))
+        key = f"{a['provider'].lower()}:{a['provider_id']}:sfx"
+        ev = AS.evaluate_sfx(a, None, slot, plan, asset_key=key)
+        cands.append({"provider": a["provider"], "provider_id": a["provider_id"], "title": a["title"], "author": a.get("author"), "duration_seconds": a.get("duration_seconds"),
+                      "license": a.get("license"), "score_from_metadata": ev["score"], "recommended": ev["recommended"], "components": ev["components"],
+                      "reasons": ev["reasons"], "warnings": ev["warnings"], "blockers": ev["blockers"], "licence_flags": ev["licence_flags"]})
+    cands.sort(key=lambda c: (bool(c["blockers"]), -c["score_from_metadata"]))
+    return {"ok": bool(cands), "slot": slot, "candidates": cands[:limit], "provider_errors": res.get("provider_errors", {}),
+            "note": "Scored from provider metadata before the preview was measured; run evaluate_audio_asset for the real analysis."}
+
+
+@mcp.tool()
+@guarded
+def add_sfx_to_plan(project_id: str, canonical_key: str, timeline_start: float | None = None, in_s: float | None = None, out_s: float | None = None,
+                    volume_db: float | None = None, allow_blocked: bool = False) -> dict[str, Any]:
+    '''Insert an evaluated sound effect (from evaluate_audio_asset with media_type=sfx) into the plan as role=sfx at timeline_start (default: the evaluation's suggestion),
+    with the suggested trim and volume unless overridden. Rejects: an unevaluated or missing asset, a non-sfx asset, a time outside the edit, an invalid trim, and evaluations
+    with blockers (speech overlap, non-commercial licence) unless allow_blocked=true after review. Creates a new draft plan revision; the plan needs re-approval.'''
+    pdir = _pdir(project_id)
+    data = read_json(analysis_dir(pdir) / "audio_candidates.json", {}) or {}
+    if canonical_key not in data:
+        raise KeyError(f"{canonical_key} (run evaluate_audio_asset with media_type=sfx first)")
+    plan = P.load_plan(pdir)
+    ent = data[canonical_key]
+    item = AS.sfx_plan_item(plan, ent["record"], ent["evaluation"], timeline_start=timeline_start, in_s=in_s, out_s=out_s, volume_db=volume_db, allow_blocked=allow_blocked)
+    new = P.revise_plan(plan, [{"op": "add_audio", "audio": item.model_dump(mode="json")}], note=f"added sfx {canonical_key} at {item.timeline_start}s")
+    P.save_plan(pdir, new)
+    return {"ok": True, "revision": new.revision, "audio": item.model_dump(mode="json"), "validation": _validate(pdir, new),
+            "next": "approve_edit_plan again, then follow get_capcut_steps for the new audio item."}
 
 
 # ------------------------------------------------------------------ critique

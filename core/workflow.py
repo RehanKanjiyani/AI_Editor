@@ -18,6 +18,7 @@ EVIDENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 # call must have been taken recently.
 DIRECT_EVIDENCE_MAX_AGE_SECONDS = 600.0
 CLOCK_SLACK_SECONDS = 2.0
+EXPORT_FILE_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
 
 class WorkflowManager:
@@ -272,7 +273,8 @@ class WorkflowManager:
 
     def record_operation(self, pid: str, action: str, description: str, status: OperationStatus = OperationStatus.EXECUTED_UNVERIFIED,
                          evidence: str | None = None, error: str | None = None, recovery_action: str | None = None,
-                         evidence_files: Sequence[str] | None = None, plan_item: str | None = None) -> EditOperation:
+                         evidence_files: Sequence[str] | None = None, plan_item: str | None = None,
+                         expected_destination: str | None = None, expected_destination_kind: str | None = None) -> EditOperation:
         files: list[str] = []
         if evidence_files:
             files = self._resolve_evidence_files(pid, evidence_files, max_age_seconds=DIRECT_EVIDENCE_MAX_AGE_SECONDS)
@@ -285,6 +287,7 @@ class WorkflowManager:
             evidence=evidence.strip() if evidence else None, evidence_files=files,
             error=error.strip() if error else None,
             recovery_action=recovery_action.strip() if recovery_action else None, plan_item=plan_item,
+            expected_destination=expected_destination, expected_destination_kind=expected_destination_kind,
         )
         st.operations.append(op)
         self._save(st)
@@ -346,8 +349,13 @@ class WorkflowManager:
             raise WorkflowStateError(f"Exports are recorded in stage 9_export_verify (current: {st.current_stage.value}).")
         if not destination.strip():
             raise WorkflowStateError("destination (the folder/file chosen in CapCut's export dialog) is required.")
-        return self.record_operation(pid, "export", (description or "Export from CapCut") + f" -> {destination.strip()}",
-                                     OperationStatus.EXECUTED_UNVERIFIED)
+        dest = Path(destination.strip()).expanduser()
+        # A relative destination is taken relative to the project folder (and stored resolved/absolute).
+        resolved = (dest if dest.is_absolute() else self.project_dir(pid) / dest).resolve()
+        kind = "file" if resolved.suffix.lower() in EXPORT_FILE_SUFFIXES else ("directory" if resolved.is_dir() or not resolved.suffix else "file")
+        return self.record_operation(pid, "export", (description or "Export from CapCut") + f" -> {resolved}",
+                                     OperationStatus.EXECUTED_UNVERIFIED, expected_destination=str(resolved),
+                                     expected_destination_kind=kind)
 
     def _other_known_media_hashes(self, pid: str) -> set[str]:
         mf = self.project_dir(pid) / "assets_manifest.json"
@@ -403,10 +411,24 @@ class WorkflowManager:
             elif op.action != "export" or op.invalidated:
                 problems.append(f"Operation {op.operation_id} is not a current export operation.")
             else:
+                if op.status != OperationStatus.VERIFIED:
+                    problems.append(f"The export operation is {op.status.value}, not verified: capture the export-complete screen and "
+                                    "call verify_edit_operation on it first.")
                 if not op.evidence_files:
                     problems.append("The export operation has no screenshot evidence: capture the export-complete state "
                                     "and attach it with verify_edit_operation.")
                 evidence_files = list(op.evidence_files)
+                if not op.expected_destination:
+                    problems.append("The export operation has no structured destination (recorded before this check existed); "
+                                    "record a new one with begin_export_operation.")
+                else:
+                    exp = Path(op.expected_destination)
+                    actual = path.resolve()
+                    if op.expected_destination_kind == "directory":
+                        if actual.parent != exp:
+                            problems.append(f"The file is in {actual.parent}, but the export was recorded as going to folder {exp}.")
+                    elif actual != exp:
+                        problems.append(f"The file is {actual}, but the export was recorded as going to {exp}.")
                 if path.is_file() and path.stat().st_mtime < datetime.fromisoformat(op.created_at).timestamp() - CLOCK_SLACK_SECONDS:
                     problems.append("The file was last written BEFORE the export operation was recorded, so this export "
                                     "step did not produce it.")

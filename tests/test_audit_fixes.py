@@ -366,7 +366,7 @@ def test_docs_mention_every_server_and_tool():
         names = re.findall(r"@mcp\.tool\([^)]*\)\s*\n\s*def (\w+)", src) or re.findall(r"\n\s*def (\w+)\(", src)
         assert names
     documented = set(re.findall(r"^### `(\w+)`", tools_doc, re.M))
-    assert len(documented) == 44
+    assert len(documented) == 48
     for doc in ("AGENTS.md", "README.md"):
         text = (root / doc).read_text(encoding="utf-8")
         for server in ("computer-use", "media-tools", "workflow-tools", "analysis-tools"):

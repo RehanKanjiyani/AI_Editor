@@ -254,7 +254,7 @@ Audit project directories, state, and manifest integrity.
 | `project_id` | string | yes |
 
 
-## analysis-tools (24 tools)
+## analysis-tools (28 tools)
 
 ### `analysis_status`
 
@@ -308,30 +308,65 @@ Summary of all indexed clips, or the full record (shots, flags, annotations, tra
 
 ### `make_contact_sheet`
 
-Write one image of every shot's keyframe (with shot number and times) and return its path. Look at it (image Read) and then call annotate_footage.
+Write ONE PAGE of a contact sheet and return its image path plus paging data. Every indexed shot is covered across pages (nothing is dropped): shots are ordered by
+clip then shot number, `per_page` tiles per page, each tile labelled with clip id, shot number, source-time range and inspection status. clip_id=None covers the whole
+project. Response: page, total_pages, next_page (null on the last page), next_call, and `tiles` (clip_id, shot_index, start, end, source_path, status). Look at the image,
+then annotate_footage (shot_index=...) for what you SEE, or mark_shots_inspected for shots that show nothing relevant. only_uninspected=true shows just usable shots still
+needing inspection; that set shrinks as you work, so keep requesting page 1. Check get_annotation_coverage to know when everything has been looked at.
 
 | Parameter | Type | Required |
 |---|---|---|
 | `project_id` | string | yes |
-| `clip_id` | string | yes |
+| `clip_id` | string | no |
+| `page` | integer | no |
+| `per_page` | integer | no |
+| `only_uninspected` | boolean | no |
 
 ### `annotate_footage`
 
-Record what is actually visible in a time range of a clip (description required). framing: good | ok | poor. This is the evidence the selector uses
-for relevance; file names and titles are NOT. Write only what you can see in the thumbnails or preview.
+Record what is actually visible in a time range of a clip (description required). Give start+end (seconds in the SOURCE clip) or a shot_index (range defaults to
+that shot). The annotation is linked to the clip, its source file and the shots it overlaps. framing: good | ok | poor. An identical annotation is not added twice
+(returns the existing one with duplicate=true); pass annotation_id to correct an existing annotation in place. This is the evidence the selector uses for relevance;
+file names, titles and image metrics are NOT. Write only what you can see in the thumbnails or preview; never describe a shot you have not looked at.
 
 | Parameter | Type | Required |
 |---|---|---|
 | `project_id` | string | yes |
 | `clip_id` | string | yes |
-| `start` | number | yes |
-| `end` | number | yes |
-| `description` | string | yes |
+| `start` | number | no |
+| `end` | number | no |
+| `description` | string | no |
 | `tags` | array | no |
 | `subjects` | array | no |
 | `actions` | array | no |
 | `framing` | string | no |
 | `quality_note` | string | no |
+| `shot_index` | integer | no |
+| `annotation_id` | string | no |
+
+### `mark_shots_inspected`
+
+Record that you LOOKED at these shots (contact sheet or preview) and they show nothing relevant, with a note saying what they show instead. This is different
+from uninspected shots: it makes coverage complete without inventing a description. Use annotate_footage when the shot does show something. Shots that already have
+annotations are skipped. Never mark shots you have not looked at.
+
+| Parameter | Type | Required |
+|---|---|---|
+| `project_id` | string | yes |
+| `clip_id` | string | yes |
+| `shot_indices` | array | yes |
+| `note` | string | yes |
+
+### `get_annotation_coverage`
+
+Which shots have been inspected: per shot annotated | partially_annotated | inspected_nothing_relevant | uninspected (unusable shots are listed but need no inspection).
+`complete` is true only when every usable shot is annotated or explicitly marked. `next_to_inspect` lists what to look at next (clip, shot, time range).
+
+| Parameter | Type | Required |
+|---|---|---|
+| `project_id` | string | yes |
+| `clip_id` | string | no |
+| `limit` | integer | no |
 
 ### `import_transcript`
 
@@ -453,8 +488,11 @@ only (a preview has not been measured yet): confirm with evaluate_audio_asset. I
 
 ### `evaluate_audio_asset`
 
-Download the asset's provider preview (resolved by id from the provider API), measure it (tempo, onsets, loudness, clipping) and score it against the plan: duration, tempo vs
-reference, how many planned cuts fall on beats (with a suggested start offset), mood, speech conflict, licence. Result is stored for add_music_to_plan.
+Download the asset's provider preview (resolved by id from the provider API), measure it (tempo, onsets, loudness, clipping) and score it against the plan.
+media_type=music: duration, tempo vs reference, cuts on beats (with a suggested start offset), mood, speech conflict, licence; use add_music_to_plan next.
+media_type=sfx: REQUIRES slot_time (seconds on the edit timeline; slot_kind whoosh|hit|pop optional): scores sound character, duration, timing/attack alignment,
+overlap with speech and music, repetition, licence, technical quality, and returns a suggested placement/trim/volume, blockers and attribution; use add_sfx_to_plan next.
+Stored for the add_* tools. Nothing is added to the plan here.
 
 | Parameter | Type | Required |
 |---|---|---|
@@ -462,6 +500,8 @@ reference, how many planned cuts fall on beats (with a suggested start offset), 
 | `provider` | string | yes |
 | `provider_id` | string | yes |
 | `media_type` | string | no |
+| `slot_time` | number | no |
+| `slot_kind` | string | no |
 
 ### `add_music_to_plan`
 
@@ -474,12 +514,41 @@ Add an evaluated music track to the plan as role=music: start offset from the ev
 
 ### `suggest_sfx_slots`
 
-Propose where sound effects could be placed (transitions, hard cuts, text appearing), skipping speech, with a search query for each. Then search_audio (media-tools,
-audio_kind=sfx), evaluate_audio_asset(media_type=sfx), and add via revise_edit_plan add_audio with role=sfx.
+Propose where sound effects could be placed (transitions, hard cuts, text appearing), skipping speech, with a search query for each. Then suggest_sfx (search + metadata ranking for one slot),
+evaluate_audio_asset(media_type=sfx, slot_time=...), and add_sfx_to_plan. Slots are proposals only; nothing is added automatically.
 
 | Parameter | Type | Required |
 |---|---|---|
 | `project_id` | string | yes |
+
+### `suggest_sfx`
+
+Search Freesound for effects for ONE placement slot (a time from suggest_sfx_slots, or any time in the edit; slot_kind whoosh|hit|pop) and rank them from provider
+metadata only: character match, duration fit, licence, repetition and speech/music overlap at that time. Nothing is downloaded or added. Confirm a candidate with
+evaluate_audio_asset(media_type=sfx, slot_time=...) and add it with add_sfx_to_plan. Results with `blockers` (speech overlap, non-commercial licence) are listed but not recommended.
+
+| Parameter | Type | Required |
+|---|---|---|
+| `project_id` | string | yes |
+| `slot_time` | number | yes |
+| `slot_kind` | string | no |
+| `limit` | integer | no |
+
+### `add_sfx_to_plan`
+
+Insert an evaluated sound effect (from evaluate_audio_asset with media_type=sfx) into the plan as role=sfx at timeline_start (default: the evaluation's suggestion),
+with the suggested trim and volume unless overridden. Rejects: an unevaluated or missing asset, a non-sfx asset, a time outside the edit, an invalid trim, and evaluations
+with blockers (speech overlap, non-commercial licence) unless allow_blocked=true after review. Creates a new draft plan revision; the plan needs re-approval.
+
+| Parameter | Type | Required |
+|---|---|---|
+| `project_id` | string | yes |
+| `canonical_key` | string | yes |
+| `timeline_start` | number | no |
+| `in_s` | number | no |
+| `out_s` | number | no |
+| `volume_db` | number | no |
+| `allow_blocked` | boolean | no |
 
 ### `critique_export`
 

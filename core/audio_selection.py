@@ -9,7 +9,8 @@ from __future__ import annotations
 import re
 from typing import Any
 from core.analysis import text as T
-from core.planner import AudioSource, EditPlan, PlanAudio
+from pathlib import Path
+from core.planner import AudioSource, EditPlan, PlanAudio, PlanError
 
 MOOD_BY_STYLE = {"fast_paced": ["energetic", "upbeat"], "very_fast_paced": ["energetic", "driving"], "slow_paced": ["calm", "ambient"],
                  "medium_paced": ["groove", "light"], "high_contrast": ["bold"], "colourful": ["bright", "fun"]}
@@ -161,3 +162,225 @@ def music_plan_item(plan: EditPlan, asset_record: dict[str, Any], suggestion: di
 
 def slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+
+
+# =================================================================== SFX evaluation and insertion
+# What each kind of slot wants. Vocabulary matching uses provider title/tags: that is METADATA about the sound (what the
+# uploader says it is), which is a legitimate signal for a sound's character, and it is labelled as such in the reasons.
+SFX_KINDS: dict[str, dict[str, Any]] = {
+    "whoosh": {"words": {"whoosh", "woosh", "swoosh", "swish", "sweep", "swipe", "transition", "riser", "air"}, "min": 0.3, "max": 1.5, "attack": False},
+    "hit": {"words": {"hit", "impact", "thud", "boom", "punch", "slam", "stinger", "drum", "bass"}, "min": 0.1, "max": 1.5, "attack": True},
+    "pop": {"words": {"pop", "click", "tap", "ui", "blip", "bubble", "button", "snap"}, "min": 0.05, "max": 0.7, "attack": True},
+}
+SFX_BASE_DB = -10.0
+SFX_MIN_SPACING_S = 1.0
+SFX_WEIGHTS = {"character": 0.30, "duration": 0.15, "timing": 0.15, "mix": 0.15, "repetition": 0.10, "licence": 0.10, "technical": 0.05}
+SFX_RECOMMEND_AT = 0.55   # and the character must be confirmed by the sound's own metadata/analysis (>= 0.5)
+
+
+def _voice_intervals(plan: EditPlan) -> list[tuple[float, float]]:
+    v = [(a.timeline_start, a.timeline_end) for a in plan.audio if a.role in ("dialogue", "voiceover") and a.timeline_end is not None]
+    return v + [(c.timeline_start, c.timeline_end) for c in plan.clips if not c.mute_source_audio]
+
+
+def _music_intervals(plan: EditPlan, total: float) -> list[tuple[float, float]]:
+    return [(a.timeline_start, a.timeline_end if a.timeline_end is not None else total) for a in plan.audio if a.role == "music"]
+
+
+def evaluate_sfx(asset: dict[str, Any], analysis: dict[str, Any] | None, slot: dict[str, Any], plan: EditPlan, *,
+                 asset_key: str | None = None) -> dict[str, Any]:
+    '''Score one SFX candidate for one placement slot ({"time","kind","reason", optional "max_duration"}).
+
+    Nothing is accepted here: the result is a reviewable proposal with per-component scores, reasons, warnings, a suggested
+    placement/trim/volume (what insert would use) and licence/attribution data. `recommended` is advice, never a decision.
+    '''
+    kind = slot.get("kind") if slot.get("kind") in SFX_KINDS else None
+    spec = SFX_KINDS.get(kind or "hit")
+    t = float(slot["time"])
+    total = plan.total_duration or plan.target.duration_seconds or 0.0
+    comps: dict[str, float] = {}
+    reasons: list[str] = []
+    warnings: list[str] = []
+    blockers: list[str] = []
+    if kind is None:
+        warnings.append(f"slot kind {slot.get('kind')!r} is not one of {sorted(SFX_KINDS)}; character scored from the slot query only")
+    # --- character: what the uploader says the sound is vs what this slot needs (metadata, not listening)
+    meta_tokens = {T.stem(w) for w in T.tokens(" ".join([asset.get("title") or "", *asset.get("tags", [])]))}
+    want = {T.stem(w) for w in spec["words"]} | {T.stem(w) for w in T.tokens(slot.get("query") or "")}
+    hit = sorted(meta_tokens & want)
+    comps["character"] = _clip(len(hit) / 2) if hit else 0.15
+    if hit:
+        reasons.append(f"title/tags mention {hit}, which fits a {kind or 'generic'} slot ({slot.get('reason', 'no reason given')}) [metadata]")
+    else:
+        warnings.append("title/tags do not describe a sound of the kind this slot needs; character is unconfirmed (judge from the preview)")
+    # --- duration
+    dur = (analysis or {}).get("duration_seconds") or asset.get("duration_seconds")
+    max_d = float(slot.get("max_duration") or spec["max"])
+    suggested_len = None
+    if dur:
+        if dur < spec["min"]:
+            comps["duration"] = _clip(dur / spec["min"]) * 0.7
+            warnings.append(f"sound is only {dur:.2f}s; a {kind or 'generic'} effect usually needs at least {spec['min']}s")
+        elif dur <= max_d:
+            comps["duration"] = 1.0
+            reasons.append(f"duration {dur:.2f}s fits the {max_d:.1f}s slot")
+        else:
+            comps["duration"] = _clip(max_d / dur) * 0.9 + 0.1
+            warnings.append(f"sound is {dur:.1f}s, longer than the {max_d:.1f}s slot: it will be trimmed to {max_d:.1f}s")
+        suggested_len = min(dur, max_d)
+    else:
+        comps["duration"] = 0.4
+        warnings.append("sound duration unknown")
+    # --- timing: line the sound's impact up with the moment it emphasises
+    attack = None
+    onsets = (analysis or {}).get("onsets") or []
+    if onsets:
+        attack = float(onsets[0])
+    lead = 0.0
+    if kind == "whoosh":
+        lead = (suggested_len or 0.8) * 0.6          # the sweep builds into the cut
+        reasons.append("whoosh starts early so its peak lands on the cut")
+    elif attack is not None:
+        lead = attack
+        reasons.append(f"first transient at {attack:.2f}s is placed on the moment ({t:.2f}s)")
+    start_t = round(max(0.0, t - lead), 3)
+    comps["timing"] = 1.0 if (attack is not None or kind == "whoosh") else 0.6
+    if attack is None and kind != "whoosh":
+        warnings.append("attack position unknown (not measured): placed at the slot time; check alignment in the preview")
+    if attack is not None and spec["attack"] and attack > 0.25:
+        comps["timing"] = 0.5
+        warnings.append(f"{attack:.2f}s of lead-in before the transient: trim it (suggested in-point applied) or the effect will feel late")
+    in_s = round(attack - 0.02, 3) if (attack is not None and spec["attack"] and attack > 0.25) else 0.0
+    if in_s > 0:
+        start_t = round(max(0.0, t - 0.02), 3)
+    if t < 0 or (total and t > total):
+        blockers.append(f"slot time {t:.2f}s is outside the edit (0-{total:.2f}s)")
+    # --- mix: speech and music overlap
+    end_t = start_t + (suggested_len or 0.5)
+    voice = [iv for iv in _voice_intervals(plan) if iv[0] < end_t and iv[1] > start_t]
+    music = [iv for iv in _music_intervals(plan, total) if iv[0] < end_t and iv[1] > start_t]
+    comps["mix"] = 1.0
+    vol = SFX_BASE_DB
+    if voice:
+        comps["mix"] = 0.0
+        blockers.append(f"the effect would overlap speech at {start_t:.2f}-{end_t:.2f}s")
+    elif music:
+        comps["mix"] = 0.85
+        vol = SFX_BASE_DB - 2.0
+        reasons.append("music is playing here; default volume lowered 2 dB so the effect sits in the mix")
+    if analysis and analysis.get("approx_rms_db") is not None and analysis["approx_rms_db"] > -14:
+        vol -= 3.0
+        warnings.append("effect is loud; default volume lowered a further 3 dB")
+    # --- repetition: same sound again, or too many effects too close together
+    others = [a for a in plan.audio if a.role == "sfx"]
+    comps["repetition"] = 1.0
+    if asset_key and any((a.source.asset_key == asset_key) for a in others):
+        n = sum(1 for a in others if a.source.asset_key == asset_key)
+        comps["repetition"] = 0.35 if n == 1 else 0.1
+        warnings.append(f"this exact sound is already used {n} time(s) in the plan: repeating one effect becomes noticeable")
+    near = [a for a in others if abs(a.timeline_start - start_t) < SFX_MIN_SPACING_S]
+    if near:
+        comps["repetition"] = min(comps["repetition"], 0.4)
+        warnings.append(f"another effect ({near[0].id}) is within {SFX_MIN_SPACING_S:.0f}s of this placement")
+    # --- licence / attribution
+    lic = (asset.get("license") or "").lower()
+    flat = lic.replace("-", "").replace(" ", "")
+    flags: list[str] = []
+    comps["licence"] = 1.0
+    if not lic:
+        comps["licence"] = 0.3
+        flags.append("licence_unknown")
+        warnings.append("provider did not state a licence: do not use until it is confirmed")
+    if "noncommercial" in flat or "by-nc" in lic or "/nc" in lic:
+        comps["licence"] = 0.0
+        flags.append("non_commercial")
+        blockers.append("licence restricts commercial use")
+    public_domain = "zero" in lic or "cc0" in flat or "publicdomain" in flat
+    if not public_domain and ("by" in lic.split() or "attribution" in lic or "creativecommons" in flat or "ccby" in flat):
+        flags.append("attribution_required")
+    # --- technical
+    comps["technical"] = 1.0
+    if analysis:
+        if (analysis.get("clipped_sample_ratio") or 0) > 0.001:
+            comps["technical"] -= 0.5
+            warnings.append("preview is clipped")
+        if (analysis.get("approx_rms_db") or 0) < -45:
+            comps["technical"] -= 0.5
+            warnings.append("preview is nearly silent")
+    else:
+        comps["technical"] = 0.5
+        warnings.append("not measured: the preview has not been downloaded and analysed")
+    score = sum(SFX_WEIGHTS[k] * comps[k] for k in SFX_WEIGHTS)
+    return {"score": round(score, 3), "components": {k: round(v, 3) for k, v in comps.items()}, "reasons": reasons, "warnings": warnings,
+            "blockers": blockers, "recommended": score >= SFX_RECOMMEND_AT and not blockers and comps["character"] >= 0.5,
+            "slot": {k: slot.get(k) for k in ("time", "kind", "reason", "query", "max_duration")},
+            "suggested": {"timeline_start": start_t, "in_s": in_s, "out_s": round(in_s + (suggested_len or max_d), 3), "volume_db": round(vol, 1),
+                          "fade_in": 0.0, "fade_out": 0.05 if (suggested_len or 0) > 0.3 else 0.0},
+            "licence_flags": flags, "attribution": attribution_text(asset), "evaluated_with_audio_analysis": analysis is not None}
+
+
+def sfx_plan_item(plan: EditPlan, asset_record: dict[str, Any], evaluation: dict[str, Any] | None = None, *, timeline_start: float | None = None,
+                  in_s: float | None = None, out_s: float | None = None, volume_db: float | None = None, item_id: str | None = None,
+                  allow_blocked: bool = False) -> PlanAudio:
+    '''Build the PlanAudio for a chosen, downloaded sound effect. Explicit arguments override the evaluation's suggestion.
+
+    Raises PlanError for: a missing/unreadable asset, a non-SFX asset, a time outside the edit, a trim that is not inside
+    the sound or not positive, and (unless allow_blocked) an evaluation that recorded blockers such as speech overlap or a
+    non-commercial licence. The caller adds the result with the add_audio plan operation, so it is validated again there.
+    '''
+    path = asset_record.get("local_path")
+    if not path or not Path(path).is_file():
+        raise PlanError(f"the SFX asset file is missing: {path!r}. Download it again (evaluate_audio_asset with media_type=sfx).")
+    if str(asset_record.get("media_type")) not in ("sfx", "MediaType.SFX"):
+        raise PlanError(f"asset was downloaded as {asset_record.get('media_type')!r}, not sfx; download it as an SFX first.")
+    sug = (evaluation or {}).get("suggested", {})
+    t = timeline_start if timeline_start is not None else sug.get("timeline_start")
+    if t is None:
+        raise PlanError("timeline_start is required (no evaluation suggestion available).")
+    total = plan.total_duration
+    if not (0.0 <= float(t) <= total):
+        raise PlanError(f"timeline_start {t} is outside the edit (0-{total:.2f}s).")
+    a_in = float(in_s if in_s is not None else sug.get("in_s", 0.0))
+    dur = asset_record.get("duration_seconds")
+    a_out = out_s if out_s is not None else sug.get("out_s")
+    if a_out is None and dur:
+        a_out = min(dur, a_in + SFX_KINDS["hit"]["max"])
+    if a_out is None:
+        raise PlanError("out_s is required: the sound's duration is unknown.")
+    a_out = float(a_out)
+    if a_in < 0 or a_out <= a_in:
+        raise PlanError(f"invalid trim: in_s={a_in}, out_s={a_out}")
+    if dur and a_out > dur + 0.05:
+        raise PlanError(f"out_s {a_out:.2f}s is beyond the end of the sound ({dur:.2f}s).")
+    if float(t) + (a_out - a_in) > total + 0.05:
+        a_out = round(a_in + (total - float(t)), 3)
+        if a_out <= a_in:
+            raise PlanError("the effect would start at the very end of the edit and have no room to play.")
+    blockers = (evaluation or {}).get("blockers") or []
+    if blockers and not allow_blocked:
+        raise PlanError("evaluation recorded blocking problems: " + "; ".join(blockers) + ". Choose another sound/time, or pass allow_blocked after review.")
+    n = sum(1 for a in plan.audio if a.role == "sfx") + 1
+    ids = {a.id for a in plan.audio}
+    while (item_id or f"s{n}") in ids and item_id is None:
+        n += 1
+    slot = (evaluation or {}).get("slot") or {}
+    return PlanAudio(id=item_id or f"s{n}", role="sfx", source=AudioSource(kind="asset", path=path, asset_key=asset_record.get("canonical_key")),
+                     in_s=a_in, out_s=round(a_out, 3), timeline_start=round(float(t), 3),
+                     volume_db=float(volume_db if volume_db is not None else sug.get("volume_db", SFX_BASE_DB)),
+                     fade_in=float(sug.get("fade_in", 0.0)), fade_out=float(sug.get("fade_out", 0.0)),
+                     reason="; ".join(filter(None, [slot.get("reason"), *(evaluation or {}).get("reasons", [])[:1]])),
+                     attribution={"text": (evaluation or {}).get("attribution"), "flags": (evaluation or {}).get("licence_flags", [])})
+
+
+def slot_for(plan: EditPlan, slot_time: float, slot_kind: str | None = None, reference: dict[str, Any] | None = None) -> dict[str, Any]:
+    '''The proposed slot nearest to slot_time (within 0.5 s), else a custom slot of the given kind at exactly that time.'''
+    if slot_time < 0 or (plan.total_duration and slot_time > plan.total_duration):
+        raise PlanError(f"slot_time {slot_time} is outside the edit (0-{plan.total_duration:.2f}s).")
+    near = [s for s in sfx_slots(plan, reference, max_slots=10_000) if abs(s["time"] - slot_time) <= 0.5 and (not slot_kind or s["kind"] == slot_kind)]
+    if near:
+        return min(near, key=lambda s: abs(s["time"] - slot_time))
+    kind = slot_kind or "hit"
+    if kind not in SFX_KINDS:
+        raise PlanError(f"slot_kind must be one of {sorted(SFX_KINDS)}")
+    query = {"whoosh": "whoosh transition", "hit": "short impact hit", "pop": "ui pop click"}[kind]
+    return {"time": round(slot_time, 2), "kind": kind, "query": query, "reason": f"custom {kind} at {slot_time:.2f}s", "max_duration": SFX_KINDS[kind]["max"]}

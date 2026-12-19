@@ -14,10 +14,10 @@ FFmpeg is used only to inspect, analyse and verify files. It never renders the e
 ## How a project runs
 
 1. Analyse a reference video (pacing, cuts, transitions, tempo, key moments) and index your footage (shots, thumbnails, quality flags, duplicates, speech).
-2. The agent looks at contact sheets, annotates what it sees, and selects clips with a score it can explain.
-3. It builds an editable, versioned **edit plan** (clips, trims, order, transitions, music, SFX, text), and the plan is approved.
+2. The agent pages through contact sheets covering every shot, annotates what it actually sees (or marks shots as inspected with nothing relevant), and selects clips with a score it can explain. Only those annotations or transcripts can make a clip relevant to a subject; provider titles and filenames cannot.
+3. It builds an editable, versioned **edit plan** (clips, trims, order, transitions, music, SFX, text; every revision is validated and atomic), evaluates music and each sound effect for fit, timing, overlap and licence, and the plan is approved.
 4. It carries the plan out in CapCut step by step, with a screenshot as evidence for each operation.
-5. It exports from CapCut, the export is verified (ffprobe, stable size, decode, provenance), then **critiqued** against the plan; blocking issues loop back to a correction stage.
+5. It exports from CapCut to a destination recorded beforehand, the export is verified (ffprobe, stable size, decode, recorded destination, timestamp, verified operation with screenshot evidence), then **critiqued** against the plan; blocking issues loop back to a correction stage.
 
 Design points: CPU-only (target: i5 10th gen, 32 GB, no usable GPU), no paid service, no required AI provider (semantic understanding comes from annotations the agent writes after viewing images; transcription and OCR are optional extras).
 

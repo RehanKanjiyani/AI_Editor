@@ -174,6 +174,9 @@ Expected: all pass on a machine with ffprobe/ffmpeg. Without them, ffprobe-depen
 | Click does nothing | CapCut may not have focus or run elevated; run both at the same privilege level. |
 | `pip install` of desktop backend fails | Needs git on `PATH`; `-SkipDesktop` to continue with the other servers. |
 | `advance_workflow_stage` refuses to leave stage 3 | No approved edit plan (`build_edit_plan`, `approve_edit_plan`) or partially verified media (`verification_level` is `header`: install ffmpeg, re-verify). |
+| `verify_export` says the file is not at the recorded destination | The path given to CapCut's export dialog must match what you passed to `begin_export_operation` (a file path, or the folder CapCut writes into). Record a new operation with the right destination. |
+| `select_clips` returns nothing and says metadata does not count | No shot has an annotation or transcript for the subject. Page through `make_contact_sheet`, `annotate_footage` / `mark_shots_inspected`, check `get_annotation_coverage`, select again. |
+| `add_sfx_to_plan` refuses | The evaluation recorded a blocker (speech overlap, non-commercial licence), the file is missing, or the time/trim is outside the edit/sound. Read the message; choose another sound or time. |
 | Cannot complete the project | Needs a verified export record and a passing critique of that export and the current plan revision. After a rollback the old ones are invalidated on purpose; export and critique again. |
 | `verify_export` says provenance problem | No `begin_export_operation` with screenshot evidence, file older than that operation, or the file is a copy of a source asset. A genuinely external file: `provenance="external"` + note. |
 | Analysis tool says ffmpeg missing / feature unavailable | Install FFmpeg or set `FFMPEG_PATH`; `analysis_status` lists which optional extras are installed. |

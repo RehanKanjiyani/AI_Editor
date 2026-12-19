@@ -14,7 +14,7 @@ from core.analysis.common import analysis_dir, now_iso, write_json
 from core.analysis.signals import hamming
 
 WEIGHTS = {"relevance": 0.35, "quality": 0.20, "action": 0.10, "composition": 0.10, "reference_similarity": 0.10,
-           "duration_fit": 0.05}
+           "duration_fit": 0.05, "metadata_hint": 0.03}
 TRIM_MARGIN = 0.08  # stay clear of the transition frames at shot edges
 
 
@@ -47,16 +47,29 @@ def _relevance(clip: dict[str, Any], shot: dict[str, Any], qt: list[str]) -> tup
             if cov * 0.8 > best:
                 best, reasons = cov * 0.8, [f"spoken words match {terms}: \"{seg['text'][:80]}\""]
     if best == 0.0:
-        meta = clip.get("manifest") or {}
-        cov, terms = T.coverage(qt, str(meta.get("title") or ""))
-        if cov > 0:
-            best = min(0.25, cov * 0.25)  # weak and flagged: a title is not a description of this shot
-            warnings.append(f"relevance rests only on the provider title matching {terms}; no annotation confirms this shot shows it")
-        elif not clip.get("annotations"):
-            warnings.append("needs_annotation: nothing in the index says what this shot shows; view its thumbnail and annotate it")
+        overlapping = [a for a in clip.get("annotations", []) if _overlap(a["start"], a["end"], shot["start"], shot["end"]) > 0]
+        mark = (clip.get("inspected") or {}).get(str(shot["index"]))
+        if overlapping:
+            warnings.append("inspected: an annotation covers this shot and does not match the subject")
+        elif mark:
+            warnings.append(f"inspected: marked as showing nothing relevant ({mark.get('note')})")
         else:
-            warnings.append("annotations exist for this clip but none describe this shot")
+            warnings.append("needs_annotation: no annotation or transcript covers this shot; view its thumbnail and annotate it")
     return best, reasons, warnings
+
+
+def _metadata_hint(clip: dict[str, Any], qt: list[str]) -> tuple[float, list[str]]:
+    '''Weak ranking hint from provider/listing metadata and the filename. It is NEVER evidence that a shot shows the
+    subject, so it cannot make a shot eligible; it only nudges the order among shots that already have evidence.'''
+    if not qt:
+        return 0.0, []
+    meta = clip.get("manifest") or {}
+    parts = [str(meta.get(k) or "") for k in ("title", "description", "tags", "query")]
+    parts.append(Path(str(clip.get("path") or "")).stem.replace("_", " ").replace("-", " "))
+    cov, terms = T.coverage(qt, " ".join(parts))
+    return (_clip(cov), [f"metadata mentions {terms}"]) if cov > 0 else (0.0, [])
+
+
 
 
 def _exposure(m: dict[str, Any]) -> float:
@@ -73,6 +86,13 @@ def score_shot(clip: dict[str, Any], shot: dict[str, Any], qt: list[str], ref: d
     comps["relevance"] = rel
     reasons += rr
     warnings += rw
+    hint, hr = _metadata_hint(clip, qt)
+    comps["metadata_hint"] = hint if qt else None
+    if hint > 0:
+        if (rel or 0) > 0:
+            reasons += [h + " (weak, supplementary)" for h in hr]
+        else:
+            warnings.append(f"{hr[0]} but that is metadata, not content: not eligible for the subject until a shot annotation or transcript confirms it")
     if m:
         comps["quality"] = _clip(0.5 * _clip(m["sharpness"] / 150.0) + 0.3 * _exposure(m) + 0.2 * _clip(m["contrast"] / 60.0))
         reasons.append(f"quality {comps['quality']:.2f} (sharpness {m['sharpness']:.0f}, exposure luma {m['mean_luma']:.0f})")
@@ -156,7 +176,10 @@ def select_clips(index: dict[str, Any], subject: str = "", target_duration: floa
                           "in_point": round(in_pt, 3), "out_point": round(in_pt + length, 3), "available": [shot["start"], shot["end"]],
                           "has_audio": (clip.get("audio") or {}).get("has_audio"), "metrics": shot.get("metrics"),
                           "source_size": [clip["probe"].get("width"), clip["probe"].get("height")],
-                          "needs_annotation": any(w.startswith("needs_annotation") for w in sc["warnings"]), **sc})
+                          "needs_annotation": any(w.startswith("needs_annotation") for w in sc["warnings"]),
+                          "eligibility": ("content_evidence" if (sc["components"].get("relevance") or 0) > 0 else
+                                          ("metadata_only" if (sc["components"].get("metadata_hint") or 0) > 0 else "no_evidence")),
+                          **sc})
     if qt and require_relevance:
         for c in cands:
             if (c["components"].get("relevance") or 0) <= 0.0:
@@ -221,6 +244,11 @@ def select_clips(index: dict[str, Any], subject: str = "", target_duration: floa
     if qt and any(c["needs_annotation"] for c in cands):
         warnings.append(f"{sum(1 for c in cands if c['needs_annotation'])} candidate shot(s) have no annotation and were not eligible for the subject; "
                         "view their contact sheets and annotate them.")
+    if qt and require_relevance and cands and not sequence:
+        meta_only = sum(1 for c in cands if c["eligibility"] == "metadata_only")
+        warnings.append("Nothing was selected: no shot has annotation or transcript evidence for the subject "
+                        f"'{subject}'" + (f" ({meta_only} shot(s) match only by provider metadata/filename, which does not count)" if meta_only else "")
+                        + ". Open the contact sheets, annotate what the shots show, then select again.")
     if not cands:
         warnings.append("No usable candidate shots. Index footage first (index_footage).")
     return {"generated_at": now_iso(), "request": {"subject": subject, "target_duration": target_duration, "desired_segment_seconds": desired,
