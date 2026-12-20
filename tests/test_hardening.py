@@ -6,6 +6,8 @@ import time
 
 import pytest
 
+from PIL import Image
+
 from core.models import OperationStatus
 from core.workflow import WorkflowStateError
 from tests.test_all import TINY_AV, _shot, needs_ffprobe
@@ -759,3 +761,75 @@ def test_mcp_add_sfx_applies_insertion_time_checks_and_records_override(tmp_path
     assert P.load_plan(pdir).audio[0].overrides[0]["final_interval"][0] == 2.5
     safe = an.add_sfx_to_plan("demo", "freesound:7:sfx", timeline_start=0.8)
     assert safe["ok"] and safe["audio"]["overrides"] == []
+
+
+# ------------------------------------------------------------------ export evidence must be an image
+def _tamper_evidence(wf, pid, op_id, rel):
+    st = wf.load_project(pid)
+    next(o for o in st.operations if o.operation_id == op_id).evidence_files = [rel]
+    wf._save(st)
+
+
+@needs_ffprobe
+@pytest.mark.parametrize("name, content", [
+    ("notes.txt", b"export finished, trust me"),
+    ("report.pdf", b"%PDF-1.4 fake"),
+    ("clip.mp4", None),                      # a real video file
+    ("screen.gif", b"GIF89a"),               # an image format outside the accepted set
+    ("noext", b"binary"),
+])
+def test_non_image_export_evidence_is_rejected_even_if_present_nonempty_and_fresh(tmp_path, name, content):
+    wf, pid = _at_export_stage(tmp_path)
+    op, exp, _ = _export_with_evidence(wf, pid)
+    bogus = wf.project_dir(pid) / "screenshots" / name
+    if content is None:
+        shutil.copy(TINY_AV, bogus)
+    else:
+        bogus.write_bytes(content)
+    now = time.time() + 5
+    os.utime(bogus, (now, now))                   # newest file in the project: present, non-empty, recent
+    _tamper_evidence(wf, pid, op.operation_id, f"screenshots/{name}")
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert not res["export_verified"]
+    assert any("is not an image" in p and "capture_screen" in p for p in res["problems"]), res["problems"]
+
+
+@needs_ffprobe
+def test_one_valid_screenshot_does_not_excuse_an_extra_non_image_attachment(tmp_path):
+    wf, pid = _at_export_stage(tmp_path)
+    op, exp, ev = _export_with_evidence(wf, pid)
+    txt = wf.project_dir(pid) / "screenshots" / "log.txt"
+    txt.write_text("done")
+    st = wf.load_project(pid)
+    next(o for o in st.operations if o.operation_id == op.operation_id).evidence_files = [ev.relative_to(wf.project_dir(pid)).as_posix(), "screenshots/log.txt"]
+    wf._save(st)
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert not res["export_verified"] and any("log.txt is not an image" in p for p in res["problems"])
+
+
+@needs_ffprobe
+def test_non_image_content_with_an_image_extension_is_rejected(tmp_path):
+    wf, pid = _at_export_stage(tmp_path)
+    op, exp, ev = _export_with_evidence(wf, pid)
+    ev.write_bytes(b"this is text pretending to be a png")
+    now = time.time() + 5
+    os.utime(ev, (now, now))
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert not res["export_verified"] and any("not a readable image" in p for p in res["problems"])
+
+
+@needs_ffprobe
+@pytest.mark.parametrize("fmt, suffix", [("PNG", ".png"), ("JPEG", ".jpg"), ("BMP", ".bmp"), ("WEBP", ".webp")])
+def test_valid_image_evidence_in_each_accepted_format_passes(tmp_path, fmt, suffix):
+    wf, pid = _at_export_stage(tmp_path)
+    op = wf.begin_export_operation(pid, "exports/final.mp4")
+    time.sleep(0.05)
+    exp = wf.project_dir(pid) / "exports" / "final.mp4"
+    shutil.copy(TINY_AV, exp)
+    time.sleep(0.05)
+    shot = wf.project_dir(pid) / "screenshots" / f"done{suffix}"
+    shot.parent.mkdir(exist_ok=True)
+    Image.effect_noise((40, 30), 60).convert("RGB").save(shot, fmt)
+    wf.verify_operation(pid, op.operation_id, "export finished dialog", [f"screenshots/{shot.name}"])
+    res = wf.verify_project_export(pid, exp, stable_seconds=0, export_operation_id=op.operation_id)
+    assert res["export_verified"], res["problems"]

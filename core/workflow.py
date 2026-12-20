@@ -14,6 +14,7 @@ from core.verification import is_fully_verified, verify_export_video, verify_wor
 
 STAGE_ORDER = list(WorkflowStage)
 EVIDENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+EVIDENCE_IMAGE_FORMATS = {"PNG", "JPEG", "BMP", "WEBP"}   # what PIL must actually detect inside the file
 # A screenshot used as evidence for an action that is being recorded in the same
 # call must have been taken recently.
 DIRECT_EVIDENCE_MAX_AGE_SECONDS = 600.0
@@ -386,12 +387,19 @@ class WorkflowManager:
                 problems.append(f"Evidence file {f} no longer exists. Capture the export-complete screen again with capture_screen and "
                                 "re-verify the export operation (verify_edit_operation) with the new file.")
                 continue
+            if p.suffix.lower() not in EVIDENCE_IMAGE_SUFFIXES:
+                problems.append(f"Evidence file {f} is not an image ({p.suffix or 'no extension'}; accepted: {', '.join(sorted(EVIDENCE_IMAGE_SUFFIXES))}). "
+                                "Export evidence must be a screenshot: capture the export-complete screen again with capture_screen and "
+                                "re-verify the export operation with that screenshot only.")
+                continue
             try:
                 if p.stat().st_size == 0:
                     raise ValueError("file is empty")
-                if p.suffix.lower() in EVIDENCE_IMAGE_SUFFIXES:
-                    with Image.open(p) as im:
-                        im.verify()
+                with Image.open(p) as im:
+                    fmt = im.format
+                    im.verify()
+                if fmt not in EVIDENCE_IMAGE_FORMATS:
+                    raise ValueError(f"image format {fmt} is not accepted")
             except Exception as exc:
                 problems.append(f"Evidence file {f} is not a readable image ({exc}). Capture the export-complete screen again with "
                                 "capture_screen and re-verify the export operation with the new file.")
